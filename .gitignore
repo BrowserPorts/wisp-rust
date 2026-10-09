@@ -2,6 +2,9 @@
 **/*.rs.bk
 *.pdb
 *.node
+*.dylib
+LICENSE-msquic
+THIRD-PARTY-NOTICES-msquic
 .DS_Store
 dist/
 *.log
@@ -12,3 +15,5 @@ node_modules/
 *.tsbuildinfo
 .env
 .env.*
+scripts/
+
