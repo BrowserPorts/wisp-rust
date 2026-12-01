@@ -1106,8 +1106,7 @@ fn apply_inspection(
                 BlockReason::ProtocolNotAllowed
                 | BlockReason::HostMismatch
                 | BlockReason::H2cDisallowed
-                | BlockReason::TlsWithoutAlpnDisallowed
-                | BlockReason::QuicInitialDisallowed => close_reason::HOST_BLOCKED,
+                | BlockReason::TlsWithoutAlpnDisallowed => close_reason::HOST_BLOCKED,
                 BlockReason::BufferExhausted => close_reason::CLIENT_ERROR,
             })
         }

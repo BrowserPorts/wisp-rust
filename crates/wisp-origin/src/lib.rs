@@ -17,6 +17,82 @@ pub enum ParsedOrigin {
     Invalid(String),
 }
 
+/// Pre-compiled origin allow/deny policy so incoming upgrades do not re-parse
+/// `origin_whitelist` / `origin_blacklist` URLs on every request.
+#[derive(Debug, Clone)]
+pub struct OriginPolicy {
+    whitelist: Option<Vec<OriginPattern>>,
+    blacklist: Vec<OriginPattern>,
+    malformed_blacklist: bool,
+    block_blank_origins: bool,
+}
+
+impl OriginPolicy {
+    pub fn from_options(options: &WispServerOptions) -> Self {
+        let whitelist = options.origin_whitelist.as_ref().map(|list| {
+            list.iter()
+                .filter_map(|e| parse_origin_pattern(e).ok())
+                .collect()
+        });
+        let mut blacklist = Vec::new();
+        let mut malformed_blacklist = false;
+        if let Some(list) = &options.origin_blacklist {
+            for entry in list {
+                match parse_origin_pattern(entry) {
+                    Ok(pat) => blacklist.push(pat),
+                    Err(_) => {
+                        malformed_blacklist = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Self {
+            whitelist,
+            blacklist,
+            malformed_blacklist,
+            block_blank_origins: options.block_blank_origins,
+        }
+    }
+
+    pub fn is_allowed(&self, origin: Option<&str>) -> bool {
+        let parsed = parse_origin_header(origin);
+        self.is_parsed_allowed(&parsed)
+    }
+
+    pub fn policy_headers(&self, origin: Option<&str>) -> (&'static str, Option<String>) {
+        let parsed = parse_origin_header(origin);
+        if !self.is_parsed_allowed(&parsed) {
+            return ("Origin", None);
+        }
+        ("Origin", acao_for_parsed(parsed))
+    }
+
+    fn is_parsed_allowed(&self, parsed: &ParsedOrigin) -> bool {
+        if matches!(parsed, ParsedOrigin::Invalid(_)) {
+            return false;
+        }
+        if let Some(whitelist) = &self.whitelist {
+            return whitelist.iter().any(|p| pattern_matches(p, parsed));
+        }
+        if self.malformed_blacklist || self.blacklist.iter().any(|p| pattern_matches(p, parsed)) {
+            return false;
+        }
+        if matches!(parsed, ParsedOrigin::Missing | ParsedOrigin::Null) {
+            return !self.block_blank_origins;
+        }
+        true
+    }
+}
+
+fn acao_for_parsed(parsed: ParsedOrigin) -> Option<String> {
+    match parsed {
+        ParsedOrigin::Origin(v) => Some(v),
+        ParsedOrigin::Null => Some("null".to_owned()),
+        _ => None,
+    }
+}
+
 fn pattern_matches(p: &OriginPattern, origin: &ParsedOrigin) -> bool {
     match (p, origin) {
         (OriginPattern::Null, ParsedOrigin::Null) => true,
@@ -112,18 +188,17 @@ pub fn origin_headers_valid(headers: &HeaderMap) -> bool {
     values.next().is_none() && first.to_str().is_ok()
 }
 
-pub fn is_origin_allowed(origin: Option<&str>, options: &WispServerOptions) -> bool {
-    let parsed = parse_origin_header(origin);
+fn is_parsed_origin_allowed(parsed: &ParsedOrigin, options: &WispServerOptions) -> bool {
     if matches!(parsed, ParsedOrigin::Invalid(_)) {
         return false;
     }
     // A whitelist that is present admits only what it lists, so an empty one
     // denies every origin. Leave it unset for no whitelist.
     if options.origin_whitelist.is_some() {
-        return list_matches(&options.origin_whitelist, &parsed);
+        return list_matches(&options.origin_whitelist, parsed);
     }
     if list_is_malformed(&options.origin_blacklist)
-        || list_matches(&options.origin_blacklist, &parsed)
+        || list_matches(&options.origin_blacklist, parsed)
     {
         return false;
     }
@@ -133,22 +208,22 @@ pub fn is_origin_allowed(origin: Option<&str>, options: &WispServerOptions) -> b
     true
 }
 
+pub fn is_origin_allowed(origin: Option<&str>, options: &WispServerOptions) -> bool {
+    let parsed = parse_origin_header(origin);
+    is_parsed_origin_allowed(&parsed, options)
+}
+
 /// Compute the policy headers to attach to either a successful upgrade or a
 /// 403 rejection. Returns `(Vary, Access-Control-Allow-Origin)`.
 pub fn policy_headers(
     origin: Option<&str>,
     options: &WispServerOptions,
 ) -> (&'static str, Option<String>) {
-    if !is_origin_allowed(origin, options) {
+    let parsed = parse_origin_header(origin);
+    if !is_parsed_origin_allowed(&parsed, options) {
         return ("Origin", None);
     }
-    let parsed = parse_origin_header(origin);
-    let acao = match parsed {
-        ParsedOrigin::Origin(v) => Some(v),
-        ParsedOrigin::Null => Some("null".to_owned()),
-        _ => None,
-    };
-    ("Origin", acao)
+    ("Origin", acao_for_parsed(parsed))
 }
 
 #[cfg(test)]
@@ -209,16 +284,22 @@ mod tests {
     fn whitelist_exact_allows() {
         let mut o = opts();
         o.origin_whitelist = Some(vec!["https://good.example".to_owned()]);
+        let policy = OriginPolicy::from_options(&o);
         assert!(is_origin_allowed(Some("https://good.example"), &o));
+        assert!(policy.is_allowed(Some("https://good.example")));
         assert!(!is_origin_allowed(Some("https://evil.example"), &o));
+        assert!(!policy.is_allowed(Some("https://evil.example")));
     }
 
     #[test]
     fn blacklist_blocks_listed() {
         let mut o = opts();
         o.origin_blacklist = Some(vec!["https://evil.example".to_owned()]);
+        let policy = OriginPolicy::from_options(&o);
         assert!(!is_origin_allowed(Some("https://evil.example"), &o));
+        assert!(!policy.is_allowed(Some("https://evil.example")));
         assert!(is_origin_allowed(Some("https://good.example"), &o));
+        assert!(policy.is_allowed(Some("https://good.example")));
     }
 
     #[test]
@@ -242,8 +323,11 @@ mod tests {
         let mut o = opts();
         o.block_blank_origins = false;
         o.origin_blacklist = Some(vec!["https://*.example.com:abc".to_owned()]);
+        let policy = OriginPolicy::from_options(&o);
         assert!(!is_origin_allowed(Some("https://good.example"), &o));
+        assert!(!policy.is_allowed(Some("https://good.example")));
         assert!(!is_origin_allowed(None, &o));
+        assert!(!policy.is_allowed(None));
         assert!(o.validate().is_err());
     }
 

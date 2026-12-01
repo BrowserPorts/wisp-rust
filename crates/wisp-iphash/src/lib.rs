@@ -20,18 +20,21 @@ use std::sync::OnceLock;
 /// is not a parseable IP address. Callers must treat `None` as unidentifiable
 /// (apply the strictest limit / reject) rather than substituting a default.
 pub fn normalize_client_ip(ip: &str) -> Option<String> {
-    let mut val = ip.trim().to_ascii_lowercase();
-    if val.is_empty() {
+    let trimmed = ip.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    if val.starts_with('[') {
-        if let Some(close) = val.find(']') {
-            val = val[1..close].to_owned();
+    let candidate = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.find(']') {
+            Some(close) => &rest[..close],
+            None => trimmed,
         }
-    }
+    } else {
+        trimmed
+    };
     // `to_canonical` folds every IPv4-mapped form (dotted `::ffff:1.2.3.4` and
     // hex `::ffff:102:304`) to the IPv4 address before any masking happens.
-    match val.parse::<IpAddr>().ok()?.to_canonical() {
+    match candidate.parse::<IpAddr>().ok()?.to_canonical() {
         IpAddr::V4(v4) => Some(v4.to_string()),
         // Loopback and the unspecified address are single hosts, not members of
         // a client /64. Masking them would put `::1` in the all-zero /64 bucket
