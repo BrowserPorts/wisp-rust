@@ -1,7 +1,9 @@
 use crate::dos_ip_key;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Poll, Waker};
 
 /// Tracks the number of *concurrently live* connections, globally and per
 /// (normalized) client IP, and enforces `max_connections` /
@@ -10,6 +12,7 @@ use std::sync::Arc;
 pub struct ConnectionLimiter {
     global: AtomicU64,
     pub(crate) per_ip: DashMap<String, u64>,
+    waiters: Mutex<Vec<Waker>>,
 }
 
 impl ConnectionLimiter {
@@ -19,6 +22,42 @@ impl ConnectionLimiter {
 
     pub fn active(&self) -> u64 {
         self.global.load(Ordering::Acquire)
+    }
+
+    /// Cheap admission pre-check without mutating per-IP state.
+    pub fn has_room(&self, client_ip: &str, max_total: u64, max_per_ip: u64) -> bool {
+        if max_total != 0 && self.global.load(Ordering::Acquire) >= max_total {
+            return false;
+        }
+        if max_per_ip != 0 {
+            let ip = dos_ip_key(client_ip);
+            if self
+                .per_ip
+                .get(&ip)
+                .is_some_and(|count| *count >= max_per_ip)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Resolves once [`Self::active`] reaches zero.
+    pub async fn wait_zero(&self) {
+        std::future::poll_fn(|cx| {
+            if self.active() == 0 {
+                return Poll::Ready(());
+            }
+            let mut waiters = self.waiters.lock();
+            if self.active() == 0 {
+                return Poll::Ready(());
+            }
+            if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                waiters.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
     }
 
     pub fn try_acquire(
@@ -88,7 +127,12 @@ impl ConnectionLimiter {
                 }
             }
         }
-        self.global.fetch_sub(1, Ordering::AcqRel);
+        if self.global.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let waiters = std::mem::take(&mut *self.waiters.lock());
+            for w in waiters {
+                w.wake();
+            }
+        }
     }
 }
 

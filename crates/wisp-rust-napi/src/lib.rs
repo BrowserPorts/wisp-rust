@@ -39,6 +39,7 @@ struct WispRustState {
     egress: Option<Arc<dyn EgressPlugin>>,
     configured_auth_tokens: HashMap<String, WispAuthTokenPolicy>,
     configured_auth_handler: Option<AuthHandler>,
+    auth_gate: Arc<AuthHandlerGate>,
     configured_limit_profiles: HashMap<String, WispServerOptions>,
     /// Banned client IP hashes. Owned here, not by the runtime, so bans set
     /// before `start()` apply from the first connection and survive a restart.
@@ -242,6 +243,7 @@ impl WispRustState {
             egress: None,
             configured_auth_tokens: HashMap::new(),
             configured_auth_handler: None,
+            auth_gate: Arc::new(AuthHandlerGate::new()),
             configured_limit_profiles: HashMap::new(),
             ip_bans: Arc::new(IpHashBans::new()),
         }
@@ -795,9 +797,6 @@ fn apply_configured_auth(runtime: &Runtime, state: &WispRustState) -> Result<()>
             return Err(Error::new(Status::InvalidArg, "limit profile is invalid"));
         }
     }
-    if let Some(base) = state.configured_limit_profiles.get(WISP_BASE_LIMIT_PROFILE) {
-        runtime.register_limit_profile(WISP_BASE_LIMIT_PROFILE.to_owned(), base.clone());
-    }
     install_auth_resolver(runtime, state);
     Ok(())
 }
@@ -810,7 +809,7 @@ fn install_auth_resolver(runtime: &Runtime, state: &WispRustState) {
     runtime.set_auth_resolver(Arc::new(NapiAuthResolver {
         tokens: state.configured_auth_tokens.clone(),
         handler: state.configured_auth_handler.clone(),
-        gate: Arc::new(AuthHandlerGate::new()),
+        gate: state.auth_gate.clone(),
     }));
 }
 

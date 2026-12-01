@@ -163,6 +163,21 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Validate startup configuration (process IP hash key, option ranges,
+    /// token file loading, and tunnel config) without starting any DoS timers
+    /// or Redis background threads.
+    pub fn validate_config(cfg: &RuntimeConfig) -> Result<(), CoreError> {
+        wisp_iphash::init_process_key()?;
+        cfg.options.validate()?;
+        if let Some(path) = &cfg.options.base.auth.token_file {
+            ReloadingTokenResolver::load(path)?;
+        }
+        if cfg.options.ip_tunnel.enabled {
+            TunnelConfig::from_options(&cfg.options.ip_tunnel, &cfg.options.base)?;
+        }
+        Ok(())
+    }
+
     /// Build the runtime state. Does **not** start a listener — call
     /// [`Runtime::bind`] for that.
     pub fn start(cfg: RuntimeConfig) -> Result<Self, CoreError> {
@@ -333,10 +348,11 @@ impl Runtime {
     pub async fn shutdown(&self) {
         self.cancel.cancel();
         let drain_ms = self.cfg.options.base.idle_timeout_ms.unwrap_or(15_000);
-        let deadline = time::Instant::now() + Duration::from_millis(drain_ms);
-        while self.connection_limiter.active() != 0 && time::Instant::now() < deadline {
-            time::sleep(Duration::from_millis(25)).await;
-        }
+        let _ = time::timeout(
+            Duration::from_millis(drain_ms),
+            self.connection_limiter.wait_zero(),
+        )
+        .await;
     }
 
     /// Bind the msquic listener and start dispatching wisp-wt sessions.

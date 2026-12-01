@@ -57,7 +57,7 @@ fn main() -> anyhow::Result<()> {
             let cfg = RuntimeConfig::from_toml(config)
                 .with_context(|| format!("failed to load config from {}", config.display()))?;
             validate_standalone_auth(&cfg)?;
-            let _runtime = Runtime::start(cfg).context("runtime validation")?;
+            Runtime::validate_config(&cfg).context("runtime validation")?;
             println!("configuration is valid");
             return Ok(());
         }
