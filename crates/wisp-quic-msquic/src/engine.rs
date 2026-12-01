@@ -85,13 +85,13 @@ impl Default for EngineConfig {
             // check runs is a byte the server buffers, so the initial windows
             // stay small: msquic grows a stream's window as the reader keeps up,
             // and must be a power of two (settings.c, "Must be power of 2").
-            stream_recv_window_default: 64 * 1024,
+            stream_recv_window_default: 256 * 1024,
             conn_flow_control_window: 16 * 1024 * 1024,
             idle_timeout_ms: 60_000,
             keep_alive_interval_ms: 0,
             min_mtu: 1248,
             max_mtu: 1500,
-            retry_memory_limit: Some(0),
+            retry_memory_limit: None,
         }
     }
 }
@@ -104,7 +104,6 @@ impl Default for EngineConfig {
 /// way round, dropping the engine hangs forever.
 pub struct MsQuicEngine {
     pub configuration: Arc<Configuration>,
-    pub client_configuration: Arc<Configuration>,
     pub registration: Arc<Registration>,
 }
 
@@ -139,15 +138,8 @@ impl MsQuicEngine {
             .load_credential(&cred)
             .map_err(EngineError::Credentials)?;
 
-        let client_configuration = Configuration::open(&registration, &alpn_refs, Some(&settings))
-            .map_err(EngineError::Configuration)?;
-        client_configuration
-            .load_credential(&CredentialConfig::new_client())
-            .map_err(EngineError::Credentials)?;
-
         Ok(Self {
             configuration: Arc::new(configuration),
-            client_configuration: Arc::new(client_configuration),
             registration: Arc::new(registration),
         })
     }
@@ -215,7 +207,7 @@ mod tests {
         let raw = s.as_ffi_ref();
         assert_eq!(raw.PeerBidiStreamCount, 4096);
         assert_eq!(raw.PeerUnidiStreamCount, 16);
-        assert_eq!(raw.StreamRecvWindowDefault, 64 * 1024);
+        assert_eq!(raw.StreamRecvWindowDefault, 256 * 1024);
         assert_eq!(raw.ConnFlowControlWindow, 16 * 1024 * 1024);
         assert_eq!(raw.IdleTimeoutMs, 60_000);
         assert_eq!(raw.KeepAliveIntervalMs, 0);
@@ -226,7 +218,7 @@ mod tests {
         assert_eq!(raw.CongestionControlAlgorithm, BBR_ALGO);
         // QUIC_SERVER_NO_RESUME.
         assert_eq!(raw.ServerResumptionLevel(), 0);
-        assert_eq!(cfg.retry_memory_limit, Some(0));
+        assert_eq!(cfg.retry_memory_limit, None);
     }
 
     #[test]

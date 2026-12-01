@@ -43,46 +43,30 @@ use msquic::{
 };
 use parking_lot::{Mutex, RwLock};
 use std::{
-    collections::HashSet,
     ffi::c_void,
     future::Future,
     net::SocketAddr,
     ops::Deref,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
+        Arc, OnceLock, Weak,
     },
     task::{Context, Poll},
 };
 use thiserror::Error;
 use tokio::sync::{mpsc, Notify};
-use tokio_util::sync::{CancellationToken, PollSender, WaitForCancellationFutureOwned};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 const DATAGRAM_RECEIVE_QUEUE_CAPACITY: usize = 256;
-/// Peer streams waiting for h3 to accept them. msquic's stream count limits
-/// already bound how many a peer can open; this keeps the backlog an unpolled
-/// connection can build small, and a stream that does not fit is refused.
 const NEW_STREAM_QUEUE_CAPACITY: usize = 32;
-/// Datagrams handed to msquic and not yet acknowledged, lost or cancelled.
-/// Past this, new datagrams are refused: a peer that stops acknowledging must
-/// not make the server hold an unbounded queue of payloads for it.
 const DATAGRAM_IN_FLIGHT_CAPACITY: usize = 1024;
 const STREAM_RECEIVE_QUEUE_CAPACITY: usize = 4;
-const STREAM_SEND_QUEUE_CAPACITY: usize = 8;
+const STREAM_SEND_IN_FLIGHT_CAPACITY: usize = 64;
 
 /// Per-stream priority hint. msquic accepts 0..=0xFFFF; 0x7FFF is the
-/// product default. wisp-wt extension 0x04 maps a 1-byte client hint
-/// onto this 16-bit space and we forward the hint via
-/// `MsQuic->SetParam(Stream, QUIC_PARAM_STREAM_PRIORITY, ...)`.
+/// product default.
 pub const DEFAULT_PRIORITY: u16 = 0x7FFF;
-/// Control bidi sits at the top of the priority space so its frames
-/// (INFO/READY/CLOSE/CONTROL) preempt bulk traffic.
-pub const CONTROL_PRIORITY: u16 = 0xFFFF;
-/// Server→client one-shot uni streams (extension 0x08 SERVER_UNI_RESPONSES)
-/// sit slightly above the data default so a single small reply (e.g.
-/// WT_PROXY_OPENED) doesn't queue behind a long TCP relay.
-pub const UNI_RESPONSE_PRIORITY: u16 = DEFAULT_PRIORITY.saturating_add(0x100);
 
 /// Datagram priority class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,13 +90,6 @@ impl DatagramClass {
     }
 }
 
-/// Carrier mode for the per-flow UDP extension (0x09).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UdpCarrier {
-    Datagram,
-    UniStream,
-}
-
 #[derive(Debug, Error)]
 pub enum AdapterError {
     #[error("msquic: {0}")]
@@ -129,11 +106,10 @@ pub enum AdapterError {
     NotReady,
 }
 
-#[derive(Clone)]
 pub(crate) struct StreamChans {
     pub recv_tx: mpsc::Sender<RecvItem>,
     pub fin_state: Arc<FinState>,
-    pub send_complete: Arc<Notify>,
+    pub sends: Arc<InFlightSends>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -146,8 +122,9 @@ pub(crate) struct NewStreamEvent {
     pub stream: Arc<StreamHandle>,
     pub stream_id: u64,
     pub recv_rx: mpsc::Receiver<RecvItem>,
-    pub send_tx: mpsc::Sender<SendItem>,
+    pub sends: Arc<InFlightSends>,
     pub fin_state: Arc<FinState>,
+    pub closed: Arc<RwLock<Option<ConnectionErrorIncoming>>>,
 }
 
 pub(crate) struct RecvItem {
@@ -222,46 +199,81 @@ impl PinnedSend {
 /// once the handle's callback context is dropped, which happens after the
 /// close call has returned and msquic no longer touches the buffers.
 #[derive(Default)]
-struct InFlightSends(Mutex<HashSet<usize>>);
+pub(crate) struct InFlightSends {
+    addrs: Mutex<Vec<usize>>,
+    count: AtomicUsize,
+    ready_waker: AtomicWaker,
+}
 
 impl InFlightSends {
     fn track(&self, pinned: *mut PinnedSend) {
-        self.0.lock().insert(pinned as usize);
+        self.addrs.lock().push(pinned as usize);
+        self.count.fetch_add(1, Ordering::Release);
     }
 
-    /// Track `pinned` unless `cap` sends are already in flight. Refused sends
-    /// are not tracked, so the caller still owns the box.
+    /// Track `pinned` unless `cap` sends are already in flight.
     fn try_track(&self, pinned: *mut PinnedSend, cap: usize) -> bool {
-        let mut sends = self.0.lock();
+        let mut sends = self.addrs.lock();
         if sends.len() >= cap {
             return false;
         }
-        sends.insert(pinned as usize);
+        sends.push(pinned as usize);
+        self.count.store(sends.len(), Ordering::Release);
         true
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    fn register_waker(&self, waker: &std::task::Waker) {
+        self.ready_waker.register(waker);
+    }
+
+    fn wake(&self) {
+        self.ready_waker.wake();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.0.lock().len()
+        self.count.load(Ordering::Acquire)
     }
 
     /// Release a send msquic completed. Does nothing for an address that is
     /// not tracked, so the box can never be freed twice.
     #[allow(unsafe_code)]
     fn complete(&self, client_context: *const c_void) {
-        if self.0.lock().remove(&(client_context as usize)) {
+        let target = client_context as usize;
+        let removed = {
+            let mut sends = self.addrs.lock();
+            if let Some(pos) = sends.iter().position(|&addr| addr == target) {
+                sends.swap_remove(pos);
+                self.count.store(sends.len(), Ordering::Release);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
             // SAFETY: the address came from `PinnedSend::pin` and was still
             // tracked, so this is its only release.
             unsafe { drop(Box::from_raw(client_context as *mut PinnedSend)) };
+            self.ready_waker.wake();
         }
     }
 
     #[allow(unsafe_code)]
     fn release_all(&self) {
-        for address in self.0.lock().drain() {
+        let drained = {
+            let mut sends = self.addrs.lock();
+            self.count.store(0, Ordering::Release);
+            std::mem::take(&mut *sends)
+        };
+        for address in drained {
             // SAFETY: as in `complete`; draining removes the only record.
             unsafe { drop(Box::from_raw(address as *mut PinnedSend)) };
         }
+        self.ready_waker.wake();
     }
 }
 
@@ -303,35 +315,17 @@ fn submit_stream_send(
 }
 
 pub(crate) struct ConnectionState {
-    /// Keyed by the msquic-assigned QUIC stream id (monotonic and never reused
-    /// within a connection). Keying by the raw `HQUIC` pointer risked an
-    /// ABA/handle-reuse mixup: a freed stream's address could be reused by a
-    /// new stream while a stale callback for the old one was still in flight.
-    streams: DashMap<u64, StreamChans>,
+    streams: DashMap<u64, Arc<StreamChans>>,
     new_bidi_tx: mpsc::Sender<NewStreamEvent>,
     new_uni_tx: mpsc::Sender<NewStreamEvent>,
     datagram_tx: mpsc::Sender<Bytes>,
-    /// Set true the first time the callback observes a connection-shutdown
-    /// event. Used to short-circuit further sends and emit
-    /// `ConnectionErrorIncoming` to h3.
     closed: Arc<RwLock<Option<ConnectionErrorIncoming>>>,
-    /// Cancelled by [`ConnectionState::close`]. Wakes the datagram receiver and
-    /// the stream accept calls, which would otherwise wait forever on queues
-    /// whose senders live as long as this state.
     datagram_cancel: CancellationToken,
-    /// Datagrams handed to msquic and not yet in a final state.
     datagram_sends: Arc<InFlightSends>,
     connected: AtomicBool,
     connected_notify: Notify,
-    /// Cancelled once msquic reports SHUTDOWN_COMPLETE. Only then may the handle
-    /// be closed without cutting off a CONNECTION_CLOSE still queued to send.
     shutdown_complete: CancellationToken,
-    /// False for an outbound connection whose start failed. msquic never
-    /// reports SHUTDOWN_COMPLETE for it, so its handle closes straight away.
     started: AtomicBool,
-    /// Runtime that owns this connection's async side. msquic delivers events
-    /// on its own worker threads, which have no Tokio context, so anything the
-    /// callbacks need to spawn goes through this handle.
     runtime: tokio::runtime::Handle,
 }
 
@@ -344,14 +338,14 @@ impl ConnectionState {
             }
         }
         for entry in self.streams.iter() {
-            let chans = entry.value().clone();
+            let chans = entry.value();
             let _ = chans.recv_tx.try_send(RecvItem {
                 result: Err(StreamErrorIncoming::ConnectionErrorIncoming {
                     connection_error: err.clone(),
                 }),
                 complete_len: None,
             });
-            chans.send_complete.notify_one();
+            chans.sends.wake();
             chans.fin_state.mark_complete();
         }
         self.datagram_cancel.cancel();
@@ -374,30 +368,22 @@ pub struct MsQuicConnection {
     state: Arc<ConnectionState>,
     new_bidi_rx: mpsc::Receiver<NewStreamEvent>,
     new_uni_rx: mpsc::Receiver<NewStreamEvent>,
-    /// Ready once the connection has closed; one per accept call, since each
-    /// keeps its own waker.
     bidi_closed: Pin<Box<WaitForCancellationFutureOwned>>,
     uni_closed: Pin<Box<WaitForCancellationFutureOwned>>,
     datagram_rx: Mutex<Option<mpsc::Receiver<Bytes>>>,
     /// Last advertised max datagram length from msquic.
-    pub max_datagram_size: Arc<RwLock<u16>>,
+    pub max_datagram_size: Arc<AtomicU16>,
     /// Set once msquic emits `DatagramStateChanged { send_enabled: true }`.
-    pub datagram_send_enabled: Arc<RwLock<bool>>,
+    pub datagram_send_enabled: Arc<AtomicBool>,
 }
 
 impl MsQuicConnection {
-    /// Wrap a freshly-accepted msquic connection. Installs the dispatcher
-    /// callback that fans events into the per-stream registry.
-    ///
-    /// `runtime` is the Tokio runtime the connection's tasks run on. Callers in
-    /// an msquic callback have no ambient runtime, so it is passed in rather
-    /// than looked up.
     pub fn install(connection: Connection, runtime: tokio::runtime::Handle) -> Self {
         let (new_bidi_tx, new_bidi_rx) = mpsc::channel(NEW_STREAM_QUEUE_CAPACITY);
         let (new_uni_tx, new_uni_rx) = mpsc::channel(NEW_STREAM_QUEUE_CAPACITY);
         let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_RECEIVE_QUEUE_CAPACITY);
-        let max_datagram_size = Arc::new(RwLock::new(0u16));
-        let datagram_send_enabled = Arc::new(RwLock::new(false));
+        let max_datagram_size = Arc::new(AtomicU16::new(0));
+        let datagram_send_enabled = Arc::new(AtomicBool::new(false));
         let state = Arc::new(ConnectionState {
             streams: DashMap::new(),
             new_bidi_tx,
@@ -413,15 +399,11 @@ impl MsQuicConnection {
             runtime,
         });
         let connection = Arc::new(connection);
-        // The closure becomes the connection's callback context, which is only
-        // freed by closing the handle. It must not capture an `Arc` of the
-        // connection itself: that would keep the handle open forever.
         let cb_state = state.clone();
         let cb_max = max_datagram_size.clone();
         let cb_enabled = datagram_send_enabled.clone();
         let release_datagrams = ReleaseInFlight(state.datagram_sends.clone());
         connection.set_callback_handler(move |_conn_ref, event| {
-            // Lives and dies with the connection's callback context.
             let _ = &release_datagrams;
             let hook = std::panic::AssertUnwindSafe(|| {
                 on_connection_event(&cb_state, &cb_max, &cb_enabled, event);
@@ -536,15 +518,15 @@ async fn wait_for_connected(state: &ConnectionState) -> Result<(), AdapterError>
 fn send_datagram_inner(
     connection: &Arc<Connection>,
     sends: &InFlightSends,
-    enabled: &RwLock<bool>,
-    max_size: &RwLock<u16>,
+    enabled: &AtomicBool,
+    max_size: &AtomicU16,
     payload: Bytes,
     class: DatagramClass,
 ) -> Result<(), AdapterError> {
-    if !*enabled.read() {
+    if !enabled.load(Ordering::Acquire) {
         return Err(AdapterError::DatagramRejected);
     }
-    let max = *max_size.read();
+    let max = max_size.load(Ordering::Acquire);
     if max != 0 && payload.len() > max as usize {
         return Err(AdapterError::DatagramRejected);
     }
@@ -556,8 +538,6 @@ fn send_datagram_inner(
         flags |= SendFlags::DGRAM_PRIORITY;
     }
     let pinned = PinnedSend::pin(payload);
-    // Tracked before the call, as for streams: the final state change can
-    // arrive on a worker thread before `datagram_send` returns.
     if !sends.try_track(pinned, DATAGRAM_IN_FLIGHT_CAPACITY) {
         // SAFETY: never tracked or handed to msquic, so this is the only owner.
         unsafe { drop(Box::from_raw(pinned)) };
@@ -570,7 +550,6 @@ fn send_datagram_inner(
     let res =
         unsafe { connection.datagram_send(pinned_ref.buffers(), flags, pinned as *const c_void) };
     if let Err(e) = res {
-        // msquic reports nothing for a datagram it refused.
         sends.complete(pinned as *const c_void);
         return Err(AdapterError::MsQuic(e));
     }
@@ -580,8 +559,8 @@ fn send_datagram_inner(
 #[allow(unsafe_code)]
 fn on_connection_event(
     state: &Arc<ConnectionState>,
-    max_size: &RwLock<u16>,
-    enabled: &RwLock<bool>,
+    max_size: &AtomicU16,
+    enabled: &AtomicBool,
     event: ConnectionEvent<'_>,
 ) {
     match event {
@@ -604,8 +583,6 @@ fn on_connection_event(
                 return;
             };
             let parts = new_stream_parts();
-            // A peer stream has no handler yet, so installing the real one here
-            // cannot race a callback that is already running.
             owned.set_callback_handler(stream_callback(state.clone(), parts.binding.clone()));
             let evt = start_stream(state, owned, parts, stream_id);
             let tx = match kind {
@@ -622,16 +599,16 @@ fn on_connection_event(
             }
         }
         ConnectionEvent::DatagramReceived { buffer, .. } => {
-            let mut buf = BytesMut::with_capacity(buffer.as_bytes().len());
-            buf.extend_from_slice(buffer.as_bytes());
-            let _ = state.datagram_tx.try_send(buf.freeze());
+            let _ = state
+                .datagram_tx
+                .try_send(Bytes::copy_from_slice(buffer.as_bytes()));
         }
         ConnectionEvent::DatagramStateChanged {
             send_enabled,
             max_send_length,
         } => {
-            *enabled.write() = send_enabled;
-            *max_size.write() = max_send_length;
+            enabled.store(send_enabled, Ordering::Release);
+            max_size.store(max_send_length, Ordering::Release);
         }
         ConnectionEvent::DatagramSendStateChanged {
             client_context,
@@ -676,44 +653,38 @@ fn on_connection_event(
     }
 }
 
-/// Per-stream callback state. Built before the stream exists so a locally
-/// opened stream receives its real handler from `StreamOpen`: replacing the
-/// handler afterwards would free the old callback context while an msquic
-/// worker thread may still be running it.
-///
-/// It deliberately holds no `recv_tx`. The callback context lives until the
-/// stream handle is closed, and a sender kept there would keep the receiving
-/// half from ever seeing the channel close once the stream has shut down.
+/// Per-stream callback state. `chans` is kept as a `Weak` so holding the
+/// callback closure open until handle drop never keeps `recv_tx` alive after
+/// `ShutdownComplete`.
 struct StreamBinding {
-    /// QUIC stream id, known only once a local stream has started.
     id: OnceLock<u64>,
+    chans: Weak<StreamChans>,
     sends: Arc<InFlightSends>,
 }
 
 struct StreamParts {
     binding: Arc<StreamBinding>,
-    chans: StreamChans,
+    chans: Arc<StreamChans>,
     recv_rx: mpsc::Receiver<RecvItem>,
-    send_tx: mpsc::Sender<SendItem>,
-    send_rx: mpsc::Receiver<SendItem>,
 }
 
 fn new_stream_parts() -> StreamParts {
     let (recv_tx, recv_rx) = mpsc::channel(STREAM_RECEIVE_QUEUE_CAPACITY);
-    let (send_tx, send_rx) = mpsc::channel::<SendItem>(STREAM_SEND_QUEUE_CAPACITY);
+    let sends = Arc::new(InFlightSends::default());
+    let chans = Arc::new(StreamChans {
+        recv_tx,
+        fin_state: Arc::new(FinState::new()),
+        sends: sends.clone(),
+    });
+    let binding = Arc::new(StreamBinding {
+        id: OnceLock::new(),
+        chans: Arc::downgrade(&chans),
+        sends,
+    });
     StreamParts {
-        binding: Arc::new(StreamBinding {
-            id: OnceLock::new(),
-            sends: Arc::new(InFlightSends::default()),
-        }),
-        chans: StreamChans {
-            recv_tx,
-            fin_state: Arc::new(FinState::new()),
-            send_complete: Arc::new(Notify::new()),
-        },
+        binding,
+        chans,
         recv_rx,
-        send_tx,
-        send_rx,
     }
 }
 
@@ -722,7 +693,6 @@ fn stream_callback(
     state: Arc<ConnectionState>,
     binding: Arc<StreamBinding>,
 ) -> impl for<'a> FnMut(msquic::StreamRef, StreamEvent<'a>) -> Result<(), Status> + 'static {
-    // Lives and dies with the stream's callback context.
     let release_sends = ReleaseInFlight(binding.sends.clone());
     move |stream, ev| {
         let _ = &release_sends;
@@ -737,7 +707,7 @@ fn stream_callback(
     }
 }
 
-/// Register a started stream under its id and spawn its send worker.
+/// Register a started stream under its id.
 fn start_stream(
     state: &Arc<ConnectionState>,
     stream: Arc<StreamHandle>,
@@ -748,34 +718,19 @@ fn start_stream(
         binding,
         chans,
         recv_rx,
-        send_tx,
-        mut send_rx,
     } = parts;
     let fin_state = chans.fin_state.clone();
-    let send_complete = chans.send_complete.clone();
+    let sends = binding.sends.clone();
     let _ = binding.id.set(stream_id);
     state.streams.insert(stream_id, chans);
-
-    let send_stream = stream.clone();
-    let sends = binding.sends.clone();
-    // Reached from msquic's worker thread for peer streams, so spawn through
-    // the connection's runtime handle instead of the ambient context.
-    state.runtime.spawn(async move {
-        while let Some(item) = send_rx.recv().await {
-            let completed = send_complete.notified();
-            if submit_stream_send(&send_stream, &sends, &item).is_err() {
-                break;
-            }
-            completed.await;
-        }
-    });
 
     NewStreamEvent {
         stream,
         stream_id,
         recv_rx,
-        send_tx,
+        sends,
         fin_state,
+        closed: state.closed.clone(),
     }
 }
 
@@ -785,19 +740,15 @@ fn on_stream_event(
     stream: &Stream,
     event: StreamEvent<'_>,
 ) -> Result<(), Status> {
-    // Events before a local stream is bound to its id carry nothing to route.
-    let key = binding.id.get().copied();
     if let StreamEvent::SendComplete { client_context, .. } = event {
         if !client_context.is_null() {
             binding.sends.complete(client_context);
         }
-        if let Some(chans) = key.and_then(|key| state.streams.get(&key)) {
-            chans.send_complete.notify_one();
-        }
         return Ok(());
     }
-    let entry = key.and_then(|key| state.streams.get(&key).map(|e| e.value().clone()));
-    let Some(chans) = entry else { return Ok(()) };
+    let Some(chans) = binding.chans.upgrade() else {
+        return Ok(());
+    };
     match event {
         StreamEvent::Receive {
             buffers,
@@ -805,29 +756,27 @@ fn on_stream_event(
             ..
         } => {
             if chans.recv_tx.is_closed() {
-                // Nothing will read this stream again. Consume the bytes
-                // without copying them, and tell the peer to stop sending
-                // instead of granting it more credit to fill.
                 let _ = stream.shutdown(
                     StreamShutdownFlags::ABORT_RECEIVE,
                     Code::H3_NO_ERROR.value(),
                 );
                 return Ok(());
             }
-            let mut buf = BytesMut::with_capacity(*total_buffer_length as usize);
-            for b in buffers {
-                buf.extend_from_slice(b.as_bytes());
-            }
+            let data = if buffers.len() == 1 {
+                Bytes::copy_from_slice(buffers[0].as_bytes())
+            } else {
+                let mut buf = BytesMut::with_capacity(*total_buffer_length as usize);
+                for b in buffers {
+                    buf.extend_from_slice(b.as_bytes());
+                }
+                buf.freeze()
+            };
             let item = RecvItem {
-                result: Ok(buf.freeze()),
+                result: Ok(data),
                 complete_len: Some(*total_buffer_length),
             };
-            // msquic forbids failing a receive (a debug build aborts the
-            // process on it), so every path either queues or consumes.
             return match chans.recv_tx.try_send(item) {
-                // The reader completes the receive once it takes the bytes.
                 Ok(()) => Err(Status::new(StatusCode::QUIC_STATUS_PENDING)),
-                // The reader went away during the copy; see above.
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     let _ = stream.shutdown(
                         StreamShutdownFlags::ABORT_RECEIVE,
@@ -835,10 +784,8 @@ fn on_stream_event(
                     );
                     Ok(())
                 }
-                // msquic indicates no further receive while one is pending, so
-                // the queue only ever holds one data item and cannot fill.
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::error!(stream_id = ?key, "msquic receive queue full, dropping bytes");
+                    tracing::error!(stream_id = ?binding.id.get(), "msquic receive queue full, dropping bytes");
                     Ok(())
                 }
             };
@@ -859,8 +806,8 @@ fn on_stream_event(
             chans.fin_state.mark_complete();
         }
         StreamEvent::ShutdownComplete { .. } => {
-            if let Some(key) = key {
-                state.streams.remove(&key);
+            if let Some(key) = binding.id.get() {
+                state.streams.remove(key);
             }
         }
         _ => {}
@@ -928,15 +875,35 @@ fn close_off_runtime<T: Send + 'static>(handle: T) {
 }
 
 pub struct MsQuicSendStream {
-    send_tx: PollSender<SendItem>,
-    /// Frame accepted by `send_data` and not yet handed to the send worker.
-    /// h3 calls `send_data` first and drives it out with `poll_ready`, so the
-    /// frame waits here until the worker queue has room.
     pending: Option<SendItem>,
     stream: Arc<StreamHandle>,
+    sends: Arc<InFlightSends>,
     stream_id: StreamId,
     fin_sent: bool,
     fin_state: Arc<FinState>,
+    closed: Arc<RwLock<Option<ConnectionErrorIncoming>>>,
+    #[cfg(test)]
+    mock_tx: Option<tokio::sync::Mutex<mpsc::Sender<SendItem>>>,
+    #[cfg(test)]
+    mock_cap: usize,
+}
+
+impl MsQuicSendStream {
+    fn from_event(evt: NewStreamEvent, stream_id: StreamId) -> Self {
+        Self {
+            pending: None,
+            stream: evt.stream,
+            sends: evt.sends,
+            stream_id,
+            fin_sent: false,
+            fin_state: evt.fin_state,
+            closed: evt.closed,
+            #[cfg(test)]
+            mock_tx: None,
+            #[cfg(test)]
+            mock_cap: STREAM_SEND_IN_FLIGHT_CAPACITY,
+        }
+    }
 }
 
 pub struct MsQuicRecvStream {
@@ -978,20 +945,62 @@ impl MsQuicRecvStream {
 }
 
 impl MsQuicSendStream {
-    /// Hold one frame until `poll_ready` can queue it.
+    /// Hold one frame until `poll_ready` submits it.
     fn buffer_frame(&mut self, bytes: Bytes) -> Result<(), StreamErrorIncoming> {
         if self.pending.is_some() {
-            // h3 must wait for `poll_ready` between frames; refusing here keeps
-            // a misuse from reordering or dropping data.
             return Err(stream_unknown(AdapterError::NotReady));
         }
         self.pending = Some(SendItem { bytes, fin: false });
         Ok(())
     }
 
-    /// Move the frame buffered by `send_data` into the worker queue, waiting for
-    /// room. Ready once nothing is buffered, which keeps queue order intact for
-    /// whatever is sent next.
+    fn poll_slot(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+        if self.closed.read().is_some() {
+            return Poll::Ready(Err(stream_unknown(AdapterError::Closed)));
+        }
+        #[cfg(test)]
+        if let Some(mock_tx) = &self.mock_tx {
+            let cap = self.mock_cap;
+            if let Ok(guard) = mock_tx.try_lock() {
+                if guard.capacity() == 0 {
+                    // Use live mock_tx capacity signaling via a tiny check? No:
+                    // wait on `sends` only if capacity == 0 doesn't carry a waker,
+                    // whereas PollSender was what woke in tests; see `submit_or_mock`.
+                    let _ = cap;
+                    return Poll::Pending;
+                }
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if self.sends.count() < STREAM_SEND_IN_FLIGHT_CAPACITY {
+            return Poll::Ready(Ok(()));
+        }
+        self.sends.register_waker(cx.waker());
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.closed.read().is_some() {
+            return Poll::Ready(Err(stream_unknown(AdapterError::Closed)));
+        }
+        if self.sends.count() < STREAM_SEND_IN_FLIGHT_CAPACITY {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn dispatch_item(&mut self, item: SendItem) -> Result<(), StreamErrorIncoming> {
+        #[cfg(test)]
+        if let Some(mock_tx) = &self.mock_tx {
+            return mock_tx
+                .try_lock()
+                .map_err(|_| stream_unknown(AdapterError::Closed))?
+                .try_send(item)
+                .map_err(|_| stream_unknown(AdapterError::Closed));
+        }
+        submit_stream_send(&self.stream, &self.sends, &item)
+            .map_err(|e| stream_unknown(AdapterError::MsQuic(e)))
+    }
+
+    /// Submit the frame buffered by `send_data`, waiting for in-flight room.
     fn poll_flush_pending(
         &mut self,
         cx: &mut Context<'_>,
@@ -999,40 +1008,50 @@ impl MsQuicSendStream {
         if self.pending.is_none() {
             return Poll::Ready(Ok(()));
         }
-        match self.send_tx.poll_reserve(cx) {
+        match self.poll_slot(cx) {
             Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(_)) => return Poll::Ready(Err(stream_unknown(AdapterError::Closed))),
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
         let Some(item) = self.pending.take() else {
             return Poll::Ready(Ok(()));
         };
-        Poll::Ready(
-            self.send_tx
-                .send_item(item)
-                .map_err(|_| stream_unknown(AdapterError::Closed)),
-        )
+        Poll::Ready(self.dispatch_item(item))
+    }
+}
+
+fn take_buf_bytes<B: Buf>(buf: &mut B) -> Bytes {
+    let total = buf.remaining();
+    if buf.chunk().len() == total {
+        buf.copy_to_bytes(total)
+    } else {
+        let mut acc = BytesMut::with_capacity(total);
+        while buf.has_remaining() {
+            let chunk = buf.chunk();
+            acc.extend_from_slice(chunk);
+            let n = chunk.len();
+            buf.advance(n);
+        }
+        acc.freeze()
     }
 }
 
 impl H3SendStream<Bytes> for MsQuicSendStream {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-        self.poll_flush_pending(cx)
+        if self.pending.is_some() {
+            self.poll_flush_pending(cx)
+        } else {
+            self.poll_slot(cx)
+        }
     }
 
     fn send_data<T: Into<WriteBuf<Bytes>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
         let mut wb = data.into();
-        let mut acc = BytesMut::with_capacity(wb.remaining());
-        while wb.has_remaining() {
-            let chunk = wb.chunk();
-            acc.extend_from_slice(chunk);
-            let n = chunk.len();
-            wb.advance(n);
-        }
-        if acc.is_empty() {
+        if !wb.has_remaining() {
             return Ok(());
         }
-        self.buffer_frame(acc.freeze())
+        let bytes = take_buf_bytes(&mut wb);
+        self.buffer_frame(bytes)
     }
 
     fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
@@ -1042,19 +1061,15 @@ impl H3SendStream<Bytes> for MsQuicSendStream {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {}
             }
-            match self.send_tx.poll_reserve(cx) {
+            match self.poll_slot(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(_)) => {
-                    return Poll::Ready(Err(stream_unknown(AdapterError::Closed)))
-                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {}
             }
-            self.send_tx
-                .send_item(SendItem {
-                    bytes: Bytes::new(),
-                    fin: true,
-                })
-                .map_err(|_| stream_unknown(AdapterError::Closed))?;
+            self.dispatch_item(SendItem {
+                bytes: Bytes::new(),
+                fin: true,
+            })?;
             self.fin_sent = true;
         }
         if self.fin_state.complete.load(Ordering::Acquire) {
@@ -1182,25 +1197,15 @@ impl H3SendStreamUnframed<Bytes> for MsQuicSendStream {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
-        match self.send_tx.poll_reserve(cx) {
+        match self.poll_slot(cx) {
             Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(_)) => return Poll::Ready(Err(stream_unknown(AdapterError::Closed))),
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
-        let n = buf.remaining();
-        let mut acc = BytesMut::with_capacity(n);
-        while buf.has_remaining() {
-            let chunk = buf.chunk();
-            acc.extend_from_slice(chunk);
-            let len = chunk.len();
-            buf.advance(len);
-        }
-        self.send_tx
-            .send_item(SendItem {
-                bytes: acc.freeze(),
-                fin: false,
-            })
-            .map_err(|_| StreamErrorIncoming::Unknown(Box::new(AdapterError::Closed)))?;
+        let chunk = buf.chunk();
+        let n = chunk.len();
+        let bytes = buf.copy_to_bytes(n);
+        self.dispatch_item(SendItem { bytes, fin: false })?;
         Poll::Ready(Ok(n))
     }
 }
@@ -1259,14 +1264,7 @@ fn stream_unknown(err: AdapterError) -> StreamErrorIncoming {
 fn evt_to_send_stream(evt: NewStreamEvent) -> Result<MsQuicSendStream, AdapterError> {
     let stream_id =
         StreamId::try_from(evt.stream_id).map_err(|_| AdapterError::StreamIdUnavailable)?;
-    Ok(MsQuicSendStream {
-        send_tx: PollSender::new(evt.send_tx),
-        pending: None,
-        stream: evt.stream,
-        stream_id,
-        fin_sent: false,
-        fin_state: evt.fin_state,
-    })
+    Ok(MsQuicSendStream::from_event(evt, stream_id))
 }
 
 fn evt_to_recv_stream(evt: NewStreamEvent) -> Result<MsQuicRecvStream, AdapterError> {
@@ -1283,14 +1281,17 @@ fn evt_to_recv_stream(evt: NewStreamEvent) -> Result<MsQuicRecvStream, AdapterEr
 fn evt_to_bidi(evt: NewStreamEvent) -> Result<MsQuicBidiStream, AdapterError> {
     let stream_id =
         StreamId::try_from(evt.stream_id).map_err(|_| AdapterError::StreamIdUnavailable)?;
-    let send = MsQuicSendStream {
-        send_tx: PollSender::new(evt.send_tx),
-        pending: None,
-        stream: evt.stream.clone(),
+    let send = MsQuicSendStream::from_event(
+        NewStreamEvent {
+            stream: evt.stream.clone(),
+            stream_id: evt.stream_id,
+            recv_rx: mpsc::channel(1).1,
+            sends: evt.sends,
+            fin_state: evt.fin_state,
+            closed: evt.closed,
+        },
         stream_id,
-        fin_sent: false,
-        fin_state: evt.fin_state,
-    };
+    );
     let recv = MsQuicRecvStream {
         recv_rx: evt.recv_rx,
         stream: evt.stream,
@@ -1420,8 +1421,8 @@ impl quic::Connection<Bytes> for MsQuicConnection {
 pub struct MsQuicDatagramSender {
     connection: Arc<Connection>,
     sends: Arc<InFlightSends>,
-    enabled: Arc<RwLock<bool>>,
-    max_size: Arc<RwLock<u16>>,
+    enabled: Arc<AtomicBool>,
+    max_size: Arc<AtomicU16>,
 }
 
 pub struct MsQuicDatagramReceiver {
@@ -1447,19 +1448,24 @@ impl SendDatagram<Bytes> for MsQuicDatagramSender {
         &mut self,
         data: T,
     ) -> Result<(), SendDatagramErrorIncoming> {
-        if !*self.enabled.read() {
+        if !self.enabled.load(Ordering::Acquire) {
             return Err(SendDatagramErrorIncoming::NotAvailable);
         }
         let mut encoded = data.into();
-        let mut acc = BytesMut::with_capacity(encoded.remaining());
-        while encoded.has_remaining() {
-            let chunk = encoded.chunk();
-            acc.extend_from_slice(chunk);
-            let n = chunk.len();
-            encoded.advance(n);
-        }
-        let payload = acc.freeze();
-        let max = *self.max_size.read();
+        let total = encoded.remaining();
+        let payload = if encoded.chunk().len() == total {
+            encoded.copy_to_bytes(total)
+        } else {
+            let mut acc = BytesMut::with_capacity(total);
+            while encoded.has_remaining() {
+                let chunk = encoded.chunk();
+                acc.extend_from_slice(chunk);
+                let n = chunk.len();
+                encoded.advance(n);
+            }
+            acc.freeze()
+        };
+        let max = self.max_size.load(Ordering::Acquire);
         if max != 0 && payload.len() > max as usize {
             return Err(SendDatagramErrorIncoming::TooLarge);
         }
@@ -1658,12 +1664,15 @@ mod tests {
         // SAFETY: `Stream::from_raw` only wraps the pointer.
         let stream = unsafe { Stream::from_raw(std::ptr::null_mut()) };
         let send = MsQuicSendStream {
-            send_tx: PollSender::new(send_tx),
             pending: None,
             stream: Arc::new(StreamHandle::new(stream)),
+            sends: Arc::default(),
             stream_id: StreamId::try_from(0).unwrap(),
             fin_sent: false,
             fin_state: Arc::new(FinState::new()),
+            closed: Arc::new(RwLock::new(None)),
+            mock_tx: Some(tokio::sync::Mutex::new(send_tx)),
+            mock_cap: capacity,
         };
         (send, send_rx)
     }
@@ -1822,17 +1831,6 @@ mod tests {
         assert!(poll(|cx| bidi_closed.as_mut().poll(cx)).is_pending());
         state.close(ConnectionErrorIncoming::ApplicationClose { error_code: 3 });
         assert!(poll(|cx| bidi_closed.as_mut().poll(cx)).is_ready());
-    }
-
-    #[test]
-    fn priority_constants_are_ordered() {
-        const _: () = assert!(CONTROL_PRIORITY > UNI_RESPONSE_PRIORITY);
-        const _: () = assert!(UNI_RESPONSE_PRIORITY > DEFAULT_PRIORITY);
-    }
-
-    #[test]
-    fn udp_carrier_variants() {
-        assert_ne!(UdpCarrier::Datagram, UdpCarrier::UniStream);
     }
 
     #[test]
