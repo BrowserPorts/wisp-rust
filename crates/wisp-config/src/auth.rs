@@ -6,7 +6,7 @@ use crate::narrow::{
 use crate::options::{
     ConfigError, HostPortRule, Result, WispServerOptions, WISP_BASE_LIMIT_PROFILE,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -17,7 +17,7 @@ use std::sync::{Arc, RwLock};
 /// Per-token restrictions. Unknown keys are rejected, so a misspelled
 /// restriction cannot leave a token unrestricted. A policy only narrows the
 /// options it is applied to, see [`WispAuthTokenPolicy::apply_to`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WispAuthTokenPolicy {
     #[serde(alias = "limit_profile")]
