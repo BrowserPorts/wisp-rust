@@ -97,18 +97,30 @@ impl FragHeader {
         }
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub fn write_to(&self, out: &mut [u8; PIECE_HEADER_LEN]) -> usize {
         match *self {
-            FragHeader::Whole => out.push(WHOLE),
+            FragHeader::Whole => {
+                out[0] = WHOLE;
+                1
+            }
             FragHeader::Piece {
                 count,
                 index,
                 pkt_id,
             } => {
-                out.push((count << 4) | index);
-                out.extend_from_slice(&pkt_id.to_le_bytes());
+                let le = pkt_id.to_le_bytes();
+                out[0] = (count << 4) | index;
+                out[1] = le[0];
+                out[2] = le[1];
+                PIECE_HEADER_LEN
             }
         }
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        let mut buf = [0u8; PIECE_HEADER_LEN];
+        let n = self.write_to(&mut buf);
+        out.extend_from_slice(&buf[..n]);
     }
 }
 

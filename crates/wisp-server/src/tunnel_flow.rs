@@ -529,9 +529,9 @@ impl Sink {
                     frame.put_u8(class);
                     frame.put_u8(datagram_kind::IP);
                     frame.put_u32_le(tunnel_id);
-                    let mut h = Vec::with_capacity(3);
-                    header.encode(&mut h);
-                    frame.extend_from_slice(&h);
+                    let mut h = [0u8; 3];
+                    let hlen = header.write_to(&mut h);
+                    frame.extend_from_slice(&h[..hlen]);
                     frame.extend_from_slice(&packet[range]);
                     if !output.datagram(frame.freeze()) {
                         return;

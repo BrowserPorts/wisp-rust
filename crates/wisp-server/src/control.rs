@@ -10,28 +10,17 @@
 //! against a recording sink.
 
 use async_trait::async_trait;
-use thiserror::Error;
 use wisp_dos::is_control_message_allowed;
 use wisp_wire::{
     decode_frame_body, frame_type, parse_close_payload, parse_control_payload,
     parse_tunnel_close_payload, parse_tunnel_payload, parse_udp_close_payload,
     parse_udp_open_payload, parse_wt_proxy_close_payload, parse_wt_proxy_open_payload,
     ProxyControl, TunnelClose, TunnelFrame, Udp, UdpClose, UdpOpenFrame, WebTransportProxy,
-    WireError, WtProxyClose,
+    WtProxyClose,
 };
 
 use crate::handshake::{ControlIo, ControlIoError};
 use crate::session::SessionContext;
-
-#[derive(Debug, Error)]
-pub enum ControlError {
-    #[error("control io: {0}")]
-    Io(#[from] ControlIoError),
-    #[error("frame: {0}")]
-    Frame(#[from] WireError),
-    #[error("rate limited")]
-    RateLimited,
-}
 
 /// Why the control loop returned: one of the three terminal cases for a
 /// control bidi.
