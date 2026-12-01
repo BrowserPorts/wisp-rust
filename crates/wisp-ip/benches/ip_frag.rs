@@ -2,7 +2,7 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use wisp_ip::frag::{self, FragHeader, Reassembler, PIECE_HEADER_LEN};
-use wisp_ip::packet::inspect;
+use wisp_ip::packet::{inspect, internet_checksum};
 
 fn sample_udp_ipv4(payload_len: usize) -> Vec<u8> {
     let total_len = 20 + 8 + payload_len;
@@ -13,6 +13,8 @@ fn sample_udp_ipv4(payload_len: usize) -> Vec<u8> {
     p[9] = 17; // UDP
     p[12..16].copy_from_slice(&[10, 0, 0, 2]);
     p[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    let csum = internet_checksum(&p[..20], 0);
+    p[10..12].copy_from_slice(&csum.to_be_bytes());
     p[20..22].copy_from_slice(&40000u16.to_be_bytes());
     p[22..24].copy_from_slice(&443u16.to_be_bytes());
     p[24..26].copy_from_slice(&((8 + payload_len) as u16).to_be_bytes());
