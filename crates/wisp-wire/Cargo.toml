@@ -2,13 +2,16 @@
 name = "wisp-wire"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
 bytes = { workspace = true }
 thiserror = { workspace = true }
-url = { workspace = true }
 
 [dev-dependencies]
 hex = { workspace = true }
+
+[lints]
+workspace = true

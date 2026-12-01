@@ -2,11 +2,11 @@
 name = "wisp-ws-h2"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-wisp-wisp = { path = "../wisp-wisp" }
 wisp-wisp-server = { path = "../wisp-wisp-server" }
 wisp-config = { path = "../wisp-config" }
 wisp-origin = { path = "../wisp-origin" }
@@ -18,15 +18,17 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }
-async-trait = { workspace = true }
 tracing = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
-tokio-websockets = { workspace = true }
+tokio-websockets = { workspace = true, features = ["server"] }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["client"] }
+
+[lints]
+workspace = true

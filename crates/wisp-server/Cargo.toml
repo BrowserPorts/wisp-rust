@@ -2,6 +2,7 @@
 name = "wisp-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -17,7 +18,6 @@ http = { workspace = true }
 url = { workspace = true }
 parking_lot = { workspace = true }
 dashmap = { workspace = true }
-rand = { workspace = true }
 h3 = { workspace = true }
 h3-webtransport = { workspace = true }
 h3-datagram = { workspace = true }
@@ -41,9 +41,12 @@ wisp-wisp-server = { path = "../wisp-wisp-server" }
 
 [dev-dependencies]
 h3-quinn = { workspace = true }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rcgen = "0.13"
-tempfile = "3"
+quinn = { workspace = true }
+rcgen = { workspace = true }
+tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 wisp-wisp = { path = "../wisp-wisp" }
 wisp-ip-client = { path = "../wisp-ip-client" }
+
+[lints]
+workspace = true

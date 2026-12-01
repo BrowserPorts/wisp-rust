@@ -2,6 +2,7 @@
 name = "wisp-quic-msquic"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -13,8 +14,10 @@ futures = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-http = { workspace = true }
 dashmap = { workspace = true }
 h3 = { workspace = true }
 h3-datagram = { workspace = true }
 msquic = { workspace = true }
+
+[lints]
+workspace = true

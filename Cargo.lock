@@ -2967,7 +2967,6 @@ dependencies = [
 name = "wisp-core"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
@@ -2976,7 +2975,6 @@ dependencies = [
  "wisp-config",
  "wisp-dos",
  "wisp-iphash",
- "wisp-proxy",
  "wisp-router",
  "wisp-server",
  "wisp-tun",
@@ -3062,18 +3060,13 @@ dependencies = [
 name = "wisp-proxy"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "bytes",
  "hickory-resolver",
  "libc",
  "socket2 0.5.10",
  "thiserror 1.0.69",
  "tokio",
- "tracing",
- "url",
  "wisp-config",
- "wisp-reports",
- "wisp-wire",
 ]
 
 [[package]]
@@ -3118,7 +3111,6 @@ dependencies = [
  "futures",
  "h3",
  "h3-datagram",
- "http",
  "msquic",
  "parking_lot",
  "thiserror 1.0.69",
@@ -3141,10 +3133,8 @@ dependencies = [
 name = "wisp-router"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "base64 0.22.1",
  "bytes",
- "futures",
  "http",
  "rustls",
  "rustls-pki-types",
@@ -3174,10 +3164,8 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "parking_lot",
- "serde",
  "serde_json",
  "tokio",
- "url",
  "wisp-config",
  "wisp-core",
  "wisp-iphash",
@@ -3202,7 +3190,6 @@ dependencies = [
  "msquic",
  "parking_lot",
  "quinn",
- "rand 0.8.8",
  "rcgen",
  "rustls",
  "rustls-native-certs",
@@ -3257,7 +3244,6 @@ dependencies = [
  "bytes",
  "hex",
  "thiserror 1.0.69",
- "url",
 ]
 
 [[package]]
@@ -3265,7 +3251,6 @@ name = "wisp-wisp"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "hex",
  "thiserror 1.0.69",
 ]
 
@@ -3275,11 +3260,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "dashmap",
  "futures",
  "governor",
- "hickory-resolver",
- "http",
  "libc",
  "parking_lot",
  "serde",
@@ -3289,13 +3271,10 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "url",
  "wisp-config",
  "wisp-dos",
  "wisp-inspect",
  "wisp-ip",
- "wisp-iphash",
- "wisp-origin",
  "wisp-proxy",
  "wisp-reports",
  "wisp-tun",
@@ -3306,7 +3285,6 @@ dependencies = [
 name = "wisp-ws-h2"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "bytes",
  "futures",
  "http",
@@ -3325,7 +3303,6 @@ dependencies = [
  "wisp-iphash",
  "wisp-origin",
  "wisp-reports",
- "wisp-wisp",
  "wisp-wisp-server",
 ]
 
@@ -3333,7 +3310,6 @@ dependencies = [
 name = "wisp-ws-h3"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "bytes",
  "futures",
  "h3",
@@ -3347,7 +3323,6 @@ dependencies = [
  "wisp-iphash",
  "wisp-quic-msquic",
  "wisp-reports",
- "wisp-wisp",
  "wisp-wisp-server",
 ]
 

@@ -7,7 +7,6 @@
 # typos cause `wispd` to refuse to start rather than silently ignore.
 #
 # Run:    wispd --config /etc/wispd/wispd.toml
-# Build:  see /AGENTS.md (macOS QUIC needs arch -arm64 + SDKROOT + MACOSX_DEPLOYMENT_TARGET=14.5)
 
 # ============================================================================
 # [wisp.server] — core Wisp v2 server semantics, shared by WS and WT
@@ -34,6 +33,9 @@ resolver_timeout_ms = 1000
 [wisp.destination]
 domain_blacklist    = ["*.internal.example.com"]
 # domain_whitelist  = ["*.example.com"]  # omit for no whitelist; a listed set admits only those names
+ip_blacklist        = []
+# ip_whitelist      = []
+# port_blacklist    = []
 port_whitelist      = [80, 443]       # restrict outbound ports; HTTP + HTTPS only by default
 udp_port_whitelist  = [443]           # UDP ports; omit to follow port_whitelist
 host_port_whitelist = []
@@ -147,7 +149,7 @@ allow_quic_initial       = false
 force_proxy = false
 
 # ============================================================================
-# ============================================================================
+# [wisp_websocket] — Wisp v1/v2 over WebSocket (HTTP/1.1 + HTTP/2)
 # ============================================================================
 [wisp_websocket]
 enabled               = true
@@ -158,9 +160,11 @@ cert_path             = "/etc/wispd/tls/fullchain.pem"
 key_path              = "/etc/wispd/tls/privkey.pem"
 endpoint              = "/wisp/"       # override [wisp.server].endpoint for this transport
 proxy_control_enabled = false          # true lets clients steer the embedder's egress plugin, when it installed one
-ingress_mode          = "direct_tls"                                                                    
+ingress_mode          = "direct_tls"
+# trusted_edge_secret = ""             # required when ingress_mode = "trusted_edge"
 
 # ============================================================================
+# [wisp_proxy_control] — WISP_PROXY_CONTROL extension (0x03)
 # ============================================================================
 [wisp_proxy_control]
 enabled = false                        # true needs an egress plugin from the embedder, and wisp_version = "v2"

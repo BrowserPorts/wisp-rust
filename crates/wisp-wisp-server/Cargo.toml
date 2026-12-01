@@ -2,6 +2,7 @@
 name = "wisp-wisp-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -11,8 +12,6 @@ wisp-ip = { path = "../wisp-ip" }
 wisp-tun = { path = "../wisp-tun" }
 wisp-config = { path = "../wisp-config" }
 wisp-inspect = { path = "../wisp-inspect" }
-wisp-origin = { path = "../wisp-origin" }
-wisp-iphash = { path = "../wisp-iphash" }
 wisp-reports = { path = "../wisp-reports" }
 wisp-dos = { path = "../wisp-dos" }
 wisp-proxy = { path = "../wisp-proxy" }
@@ -25,13 +24,14 @@ async-trait = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-http = { workspace = true }
-url = { workspace = true }
-hickory-resolver = { workspace = true }
-parking_lot = { workspace = true }
-dashmap = { workspace = true }
 socket2 = { workspace = true }
 governor = { workspace = true }
 
+[dev-dependencies]
+parking_lot = { workspace = true }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-libc = "0.2"
+libc = { workspace = true }
+
+[lints]
+workspace = true

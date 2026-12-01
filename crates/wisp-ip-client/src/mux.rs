@@ -667,21 +667,14 @@ impl Mux {
         entry.buf.extend_from_slice(bytes);
         let mut packets = Vec::new();
         let mut ignore = false;
-        loop {
-            let Some(id) = entry.tunnel_id.or_else(|| {
-                (entry.buf.len() >= 4).then(|| {
-                    let id = u32::from_le_bytes([
-                        entry.buf[0],
-                        entry.buf[1],
-                        entry.buf[2],
-                        entry.buf[3],
-                    ]);
-                    entry.buf.drain(..4);
-                    id
-                })
-            }) else {
-                break;
-            };
+        while let Some(id) = entry.tunnel_id.or_else(|| {
+            (entry.buf.len() >= 4).then(|| {
+                let id =
+                    u32::from_le_bytes([entry.buf[0], entry.buf[1], entry.buf[2], entry.buf[3]]);
+                entry.buf.drain(..4);
+                id
+            })
+        }) {
             entry.tunnel_id = Some(id);
             let accepts = self
                 .tunnels

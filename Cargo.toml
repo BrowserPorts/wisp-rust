@@ -37,7 +37,7 @@ bytes = "1.7"
 thiserror = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-tokio = { version = "1.40", features = ["full"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
 futures = "0.3"
 async-trait = "0.1"
@@ -76,12 +76,16 @@ rustls-native-certs = "0.8"
 hyper = { version = "1.5", features = ["http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto"] }
 http-body-util = "0.1"
-tokio-websockets = { version = "0.13", default-features = false, features = ["server", "fastrand", "sha1_smol"] }
+tokio-websockets = { version = "0.13", default-features = false, features = ["fastrand", "sha1_smol"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+libc = "0.2"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = "0.13"
+tempfile = "3"
 
 # h3 0.0.8 (latest published 2025-05-06) only exposes Protocol::WEB_TRANSPORT
 # and Protocol::CONNECT_UDP. Master adds Protocol::WEBSOCKET (and CONNECT_IP)
@@ -125,3 +129,11 @@ strip = "none"
 [profile.bench]
 inherits = "release"
 debug = true
+
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"

@@ -382,10 +382,8 @@ pub fn parse_ra(msg: &[u8]) -> Option<Advertisement> {
             }
             nd_option::RDNSS if body.len() >= 6 => {
                 ra.rdnss_lifetime_s = u32::from_be_bytes([body[2], body[3], body[4], body[5]]);
-                for chunk in body[6..].chunks_exact(16) {
-                    let mut o = [0u8; 16];
-                    o.copy_from_slice(chunk);
-                    ra.rdnss.push(Ipv6Addr::from(o));
+                for chunk in body[6..].as_chunks::<16>().0 {
+                    ra.rdnss.push(Ipv6Addr::from(*chunk));
                 }
             }
             _ => {}

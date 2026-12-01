@@ -366,11 +366,11 @@ fn quoted(q: &[u8]) -> Option<Quoted> {
 /// to 0.
 pub fn internet_checksum(data: &[u8], initial: u32) -> u16 {
     let mut sum = u64::from(initial);
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u64::from(u16::from_be_bytes([c[0], c[1]]));
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for c in chunks {
+        sum += u64::from(u16::from_be_bytes(*c));
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = remainder {
         sum += u64::from(u16::from_be_bytes([*last, 0]));
     }
     while sum >> 16 != 0 {
@@ -384,8 +384,8 @@ pub fn internet_checksum(data: &[u8], initial: u32) -> u16 {
 pub fn pseudo_header_sum(src: IpAddr, dst: IpAddr, protocol: u8, len: usize) -> u32 {
     let mut sum = 0u32;
     let mut add = |bytes: &[u8]| {
-        for c in bytes.chunks_exact(2) {
-            sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+        for c in bytes.as_chunks::<2>().0 {
+            sum += u32::from(u16::from_be_bytes(*c));
         }
     };
     match (src, dst) {

@@ -2,9 +2,13 @@
 name = "wisp-inspect"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
 bytes = { workspace = true }
 wisp-config = { path = "../wisp-config" }
+
+[lints]
+workspace = true

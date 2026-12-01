@@ -289,13 +289,13 @@ async fn round_trips(
                             open(&mut live, &mut out, window);
                         }
                     }
-                    (PACKET_CLOSE, id) => {
+                    (PACKET_CLOSE, id)
                         // Only a stream still waiting on its echo was cut.
-                        if live.remove(&id).is_some() {
-                            ERRORS.fetch_add(1, Relaxed);
-                            if mode.churns() {
-                                open(&mut live, &mut out, window);
-                            }
+                        if live.remove(&id).is_some() =>
+                    {
+                        ERRORS.fetch_add(1, Relaxed);
+                        if mode.churns() {
+                            open(&mut live, &mut out, window);
                         }
                     }
                     _ => {}

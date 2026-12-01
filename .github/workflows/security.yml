@@ -19,6 +19,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo check -p wispd --no-default-features --features ws
+      - run: cargo doc --workspace --no-deps
       - run: cargo test --workspace --all-targets
       - uses: EmbarkStudios/cargo-deny-action@v2
 

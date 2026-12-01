@@ -157,7 +157,7 @@ impl MsQuicEngine {
     /// into an [`crate::adapter::MsQuicConnection`].
     pub fn open_listener<F>(&self, handler: F) -> Result<Listener, EngineError>
     where
-        F: Fn(msquic::ListenerRef, msquic::ListenerEvent) -> Result<(), Status>
+        F: Fn(msquic::ListenerRef, msquic::ListenerEvent<'_>) -> Result<(), Status>
             + Send
             + Sync
             + 'static,

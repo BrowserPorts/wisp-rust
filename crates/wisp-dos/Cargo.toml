@@ -2,6 +2,7 @@
 name = "wisp-dos"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -13,3 +14,6 @@ wisp-iphash = { path = "../wisp-iphash" }
 redis = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true
