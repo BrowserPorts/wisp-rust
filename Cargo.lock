@@ -3060,7 +3060,7 @@ dependencies = [
 name = "wisp-proxy"
 version = "0.1.0"
 dependencies = [
- "bytes",
+ "futures",
  "hickory-resolver",
  "libc",
  "socket2 0.5.10",

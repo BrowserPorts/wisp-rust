@@ -1,16 +1,12 @@
 //! Addresses assigned to this host's network interfaces. A client that dials
 //! one of them reaches the server's own listeners through the proxy, so the
 //! destination check denies them unless loopback destinations are allowed.
-//!
-//! The list is read with `getifaddrs` on first use and again once it is older
-//! than [`REFRESH`], so an address added while the server runs is picked up
-//! without a restart.
 
 #![allow(unsafe_code)]
 
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_secs(30);
@@ -61,30 +57,40 @@ fn enumerate() -> Vec<IpAddr> {
     Vec::new()
 }
 
-type Snapshot = (Instant, Arc<HashSet<IpAddr>>);
-
-static CACHE: Mutex<Option<Snapshot>> = Mutex::new(None);
-
-fn snapshot() -> Arc<HashSet<IpAddr>> {
-    let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((at, set)) = guard.as_ref() {
-        if at.elapsed() < REFRESH {
-            return set.clone();
-        }
-    }
-    let set: Arc<HashSet<IpAddr>> = Arc::new(
-        enumerate()
-            .into_iter()
-            .map(|ip| ip.to_canonical())
-            .collect(),
-    );
-    *guard = Some((Instant::now(), set.clone()));
-    set
+struct Snapshot {
+    at: Instant,
+    addrs: HashSet<IpAddr>,
 }
+
+static CACHE: RwLock<Option<Snapshot>> = RwLock::new(None);
 
 /// `true` when `ip` is assigned to one of this host's interfaces.
 pub(crate) fn is_local_address(ip: IpAddr) -> bool {
-    snapshot().contains(&ip.to_canonical())
+    let canonical = ip.to_canonical();
+    {
+        let guard = CACHE.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(snap) = guard.as_ref() {
+            if snap.at.elapsed() < REFRESH {
+                return snap.addrs.contains(&canonical);
+            }
+        }
+    }
+    // Enumerate outside the lock so concurrent callers do not stall behind getifaddrs.
+    let addrs: HashSet<IpAddr> = enumerate().into_iter().map(|a| a.to_canonical()).collect();
+    let present = addrs.contains(&canonical);
+    let mut guard = CACHE.write().unwrap_or_else(|p| p.into_inner());
+    if guard
+        .as_ref()
+        .is_none_or(|snap| snap.at.elapsed() >= REFRESH)
+    {
+        *guard = Some(Snapshot {
+            at: Instant::now(),
+            addrs,
+        });
+    } else if let Some(snap) = guard.as_ref() {
+        return snap.addrs.contains(&canonical);
+    }
+    present
 }
 
 #[cfg(test)]

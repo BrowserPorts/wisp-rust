@@ -75,8 +75,6 @@ use thiserror::Error;
 /// Stream priority used for the control bidi. Driven into msquic's
 /// `QUIC_PARAM_STREAM_PRIORITY` so control frames preempt bulk data.
 pub const WISP_WT_CONTROL_SEND_ORDER: i32 = i32::MAX;
-/// Default for data-bearing TCP bridges.
-pub const WISP_WT_DEFAULT_DATA_SEND_ORDER: i32 = 0;
 
 pub const WISP_WT_PROXY_UPSTREAM_DATAGRAM_MAX_AGE_MS: u32 = 1_000;
 pub const WISP_WT_PROXY_UPSTREAM_DATAGRAM_HIGH_WATER_MARK: u32 = 256;
@@ -286,16 +284,8 @@ pub enum WireError {
     WtProxyCloseReasonTooShort,
     #[error("wisp-wt WT_PROXY_CLOSE reason not utf-8")]
     WtProxyCloseReasonNotUtf8,
-    #[error("wisp-wt TCP stream header too short")]
-    TcpHeaderTooShort,
-    #[error("wisp-wt WT_PROXY_SUB stream header too short")]
-    WtProxySubHeaderTooShort,
     #[error("wisp-wt unknown stream kind: {0:#04x}")]
     UnknownStreamKind(u8),
-    #[error("wisp-wt UDP uni prelude too short")]
-    UdpUniPreludeTooShort,
-    #[error("wisp-wt UDP uni chunk too short")]
-    UdpUniChunkTooShort,
     #[error("wisp-wt datagram too short")]
     DatagramTooShort,
     #[error("wisp-wt host name not utf-8")]
@@ -389,11 +379,15 @@ pub struct Datagram {
     pub payload: Bytes,
 }
 
-pub fn encode_frame(frame_type: u8, payload: &[u8]) -> Bytes {
-    let body_len = 1 + payload.len();
-    let mut out = BytesMut::with_capacity(4 + body_len);
-    out.put_u32_le(body_len as u32);
+#[inline]
+fn put_frame_header(out: &mut BytesMut, frame_type: u8, payload_len: usize) {
+    out.put_u32_le((1 + payload_len) as u32);
     out.put_u8(frame_type);
+}
+
+pub fn encode_frame(frame_type: u8, payload: &[u8]) -> Bytes {
+    let mut out = BytesMut::with_capacity(5 + payload.len());
+    put_frame_header(&mut out, frame_type, payload.len());
     out.extend_from_slice(payload);
     out.freeze()
 }
@@ -405,6 +399,17 @@ pub fn decode_frame_body(body: &[u8]) -> Result<Frame> {
     Ok(Frame {
         frame_type: body[0],
         payload: Bytes::copy_from_slice(&body[1..]),
+    })
+}
+
+/// Zero-copy [`decode_frame_body`] for callers that already hold [`Bytes`].
+pub fn decode_frame_body_bytes(body: Bytes) -> Result<Frame> {
+    if body.is_empty() {
+        return Err(WireError::FrameTooShort);
+    }
+    Ok(Frame {
+        frame_type: body[0],
+        payload: body.slice(1..),
     })
 }
 
@@ -454,8 +459,15 @@ pub fn extension_set(entries: &[ExtensionEntry]) -> std::collections::HashSet<u8
 }
 
 pub fn encode_info_frame(extensions: &[ExtensionEntry]) -> Bytes {
-    let ext = encode_extensions(extensions);
-    encode_frame(frame_type::INFO, &ext)
+    let ext_total: usize = extensions.iter().map(|e| 5 + e.payload.len()).sum();
+    let mut out = BytesMut::with_capacity(5 + ext_total);
+    put_frame_header(&mut out, frame_type::INFO, ext_total);
+    for e in extensions {
+        out.put_u8(e.id);
+        out.put_u32_le(e.payload.len() as u32);
+        out.extend_from_slice(&e.payload);
+    }
+    out.freeze()
 }
 
 pub fn parse_info_payload(payload: &[u8]) -> Result<InfoFrame> {
@@ -491,11 +503,12 @@ pub fn parse_control_payload(payload: &[u8]) -> Result<String> {
 
 pub fn encode_udp_open_frame(hostname: &str, port: u16) -> Bytes {
     let host = hostname.as_bytes();
-    let mut payload = BytesMut::with_capacity(4 + host.len());
-    payload.put_u16_le(port);
-    payload.put_u16_le(host.len() as u16);
-    payload.extend_from_slice(host);
-    encode_frame(frame_type::UDP_OPEN, &payload)
+    let mut out = BytesMut::with_capacity(9 + host.len());
+    put_frame_header(&mut out, frame_type::UDP_OPEN, 4 + host.len());
+    out.put_u16_le(port);
+    out.put_u16_le(host.len() as u16);
+    out.extend_from_slice(host);
+    out.freeze()
 }
 
 pub fn parse_udp_open_payload(payload: &[u8]) -> Result<UdpOpenFrame> {
@@ -518,9 +531,10 @@ pub fn parse_udp_open_payload(payload: &[u8]) -> Result<UdpOpenFrame> {
 }
 
 pub fn encode_udp_opened_frame(flow_id: u32) -> Bytes {
-    let mut payload = BytesMut::with_capacity(4);
-    payload.put_u32_le(flow_id);
-    encode_frame(frame_type::UDP_OPENED, &payload)
+    let mut out = BytesMut::with_capacity(9);
+    put_frame_header(&mut out, frame_type::UDP_OPENED, 4);
+    out.put_u32_le(flow_id);
+    out.freeze()
 }
 
 pub fn parse_udp_opened_payload(payload: &[u8]) -> Result<u32> {
@@ -533,10 +547,11 @@ pub fn parse_udp_opened_payload(payload: &[u8]) -> Result<u32> {
 }
 
 pub fn encode_udp_close_frame(flow_id: u32, reason: u8) -> Bytes {
-    let mut payload = BytesMut::with_capacity(5);
-    payload.put_u32_le(flow_id);
-    payload.put_u8(reason);
-    encode_frame(frame_type::UDP_CLOSE, &payload)
+    let mut out = BytesMut::with_capacity(10);
+    put_frame_header(&mut out, frame_type::UDP_CLOSE, 5);
+    out.put_u32_le(flow_id);
+    out.put_u8(reason);
+    out.freeze()
 }
 
 pub fn parse_udp_close_payload(payload: &[u8]) -> Result<UdpClose> {
@@ -551,10 +566,11 @@ pub fn parse_udp_close_payload(payload: &[u8]) -> Result<UdpClose> {
 
 pub fn encode_wt_proxy_open_frame(url: &str) -> Bytes {
     let bytes = url.as_bytes();
-    let mut payload = BytesMut::with_capacity(2 + bytes.len());
-    payload.put_u16_le(bytes.len() as u16);
-    payload.extend_from_slice(bytes);
-    encode_frame(frame_type::WT_PROXY_OPEN, &payload)
+    let mut out = BytesMut::with_capacity(7 + bytes.len());
+    put_frame_header(&mut out, frame_type::WT_PROXY_OPEN, 2 + bytes.len());
+    out.put_u16_le(bytes.len() as u16);
+    out.extend_from_slice(bytes);
+    out.freeze()
 }
 
 pub fn parse_wt_proxy_open_payload(payload: &[u8]) -> Result<String> {
@@ -574,9 +590,10 @@ pub fn parse_wt_proxy_open_payload(payload: &[u8]) -> Result<String> {
 }
 
 pub fn encode_wt_proxy_opened_frame(session_id: u32) -> Bytes {
-    let mut payload = BytesMut::with_capacity(4);
-    payload.put_u32_le(session_id);
-    encode_frame(frame_type::WT_PROXY_OPENED, &payload)
+    let mut out = BytesMut::with_capacity(9);
+    put_frame_header(&mut out, frame_type::WT_PROXY_OPENED, 4);
+    out.put_u32_le(session_id);
+    out.freeze()
 }
 
 pub fn parse_wt_proxy_opened_payload(payload: &[u8]) -> Result<u32> {
@@ -590,12 +607,13 @@ pub fn parse_wt_proxy_opened_payload(payload: &[u8]) -> Result<u32> {
 
 pub fn encode_wt_proxy_close_frame(session_id: u32, code: u32, reason: &str) -> Bytes {
     let r = reason.as_bytes();
-    let mut payload = BytesMut::with_capacity(10 + r.len());
-    payload.put_u32_le(session_id);
-    payload.put_u32_le(code);
-    payload.put_u16_le(r.len() as u16);
-    payload.extend_from_slice(r);
-    encode_frame(frame_type::WT_PROXY_CLOSE, &payload)
+    let mut out = BytesMut::with_capacity(15 + r.len());
+    put_frame_header(&mut out, frame_type::WT_PROXY_CLOSE, 10 + r.len());
+    out.put_u32_le(session_id);
+    out.put_u32_le(code);
+    out.put_u16_le(r.len() as u16);
+    out.extend_from_slice(r);
+    out.freeze()
 }
 
 pub fn parse_wt_proxy_close_payload(payload: &[u8]) -> Result<WtProxyClose> {
@@ -623,10 +641,11 @@ pub fn parse_wt_proxy_close_payload(payload: &[u8]) -> Result<WtProxyClose> {
 
 /// Encode `TUNNEL_OPEN`, `TUNNEL_OPENED` or `TUNNEL_CAPSULES`.
 pub fn encode_tunnel_frame(frame_type: u8, tunnel_id: u32, capsules: &[u8]) -> Bytes {
-    let mut payload = BytesMut::with_capacity(4 + capsules.len());
-    payload.put_u32_le(tunnel_id);
-    payload.extend_from_slice(capsules);
-    encode_frame(frame_type, &payload)
+    let mut out = BytesMut::with_capacity(9 + capsules.len());
+    put_frame_header(&mut out, frame_type, 4 + capsules.len());
+    out.put_u32_le(tunnel_id);
+    out.extend_from_slice(capsules);
+    out.freeze()
 }
 
 pub fn parse_tunnel_payload(payload: &[u8]) -> Result<TunnelFrame> {
@@ -639,11 +658,23 @@ pub fn parse_tunnel_payload(payload: &[u8]) -> Result<TunnelFrame> {
     })
 }
 
+/// Zero-copy [`parse_tunnel_payload`] for callers holding [`Bytes`].
+pub fn parse_tunnel_payload_bytes(payload: Bytes) -> Result<TunnelFrame> {
+    if payload.len() < 4 {
+        return Err(WireError::TunnelFrameTooShort);
+    }
+    Ok(TunnelFrame {
+        tunnel_id: u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]),
+        capsules: payload.slice(4..),
+    })
+}
+
 pub fn encode_tunnel_close_frame(tunnel_id: u32, reason: u8) -> Bytes {
-    let mut payload = BytesMut::with_capacity(5);
-    payload.put_u32_le(tunnel_id);
-    payload.put_u8(reason);
-    encode_frame(frame_type::TUNNEL_CLOSE, &payload)
+    let mut out = BytesMut::with_capacity(10);
+    put_frame_header(&mut out, frame_type::TUNNEL_CLOSE, 5);
+    out.put_u32_le(tunnel_id);
+    out.put_u8(reason);
+    out.freeze()
 }
 
 pub fn parse_tunnel_close_payload(payload: &[u8]) -> Result<TunnelClose> {
@@ -746,41 +777,17 @@ pub fn parse_datagram(raw: &[u8]) -> Result<Datagram> {
     })
 }
 
-/// 4-byte prelude that opens a per-flow UDP uni stream.
-pub fn encode_udp_flow_uni_prelude(flow_id: u32) -> Bytes {
-    let mut out = BytesMut::with_capacity(4);
-    out.put_u32_le(flow_id);
-    out.freeze()
-}
-
-pub fn parse_udp_flow_uni_prelude(buf: &[u8]) -> Result<u32> {
-    if buf.len() < 4 {
-        return Err(WireError::UdpUniPreludeTooShort);
+/// Zero-copy [`parse_datagram`] for callers that already hold [`Bytes`].
+pub fn parse_datagram_bytes(raw: Bytes) -> Result<Datagram> {
+    if raw.len() < 6 {
+        return Err(WireError::DatagramTooShort);
     }
-    Ok(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
-}
-
-/// `[len:u16 LE][payload]` chunk.
-pub fn encode_udp_flow_uni_chunk(payload: &[u8]) -> Bytes {
-    let mut out = BytesMut::with_capacity(2 + payload.len());
-    out.put_u16_le(payload.len() as u16);
-    out.extend_from_slice(payload);
-    out.freeze()
-}
-
-/// Try to consume one chunk from the front of `buf`. Returns
-/// `Ok(Some((payload, bytes_consumed)))` on a complete chunk, `Ok(None)` on
-/// a short read.
-pub fn try_parse_udp_flow_uni_chunk(buf: &[u8]) -> Result<Option<(Bytes, usize)>> {
-    if buf.len() < 2 {
-        return Ok(None);
-    }
-    let len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
-    let end = 2usize.saturating_add(len);
-    if buf.len() < end {
-        return Ok(None);
-    }
-    Ok(Some((Bytes::copy_from_slice(&buf[2..end]), end)))
+    Ok(Datagram {
+        class: raw[0],
+        kind: raw[1],
+        flow_id: u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]),
+        payload: raw.slice(6..),
+    })
 }
 
 #[cfg(test)]
@@ -997,22 +1004,6 @@ mod tests {
         buf.put_u8(0xff);
         let err = try_parse_bidi_stream_header(&buf).unwrap_err();
         assert!(matches!(err, WireError::UnknownStreamKind(0xff)));
-    }
-
-    #[test]
-    fn udp_uni_prelude_and_chunk() {
-        let prelude = encode_udp_flow_uni_prelude(0xcafebabe);
-        assert_eq!(parse_udp_flow_uni_prelude(&prelude).unwrap(), 0xcafebabe);
-        let chunk = encode_udp_flow_uni_chunk(b"hello");
-        let (payload, consumed) = try_parse_udp_flow_uni_chunk(&chunk).unwrap().unwrap();
-        assert_eq!(payload.as_ref(), b"hello");
-        assert_eq!(consumed, chunk.len());
-    }
-
-    #[test]
-    fn udp_uni_chunk_short_returns_none() {
-        let chunk = encode_udp_flow_uni_chunk(b"hello");
-        assert!(try_parse_udp_flow_uni_chunk(&chunk[..3]).unwrap().is_none());
     }
 
     #[test]

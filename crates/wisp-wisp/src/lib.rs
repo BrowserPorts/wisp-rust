@@ -304,14 +304,10 @@ pub fn write_data_header(stream_id: u32, buf: &mut [u8]) {
 
 pub fn encode_data(stream_id: u32, payload: &[u8]) -> Bytes {
     let mut buf = BytesMut::with_capacity(PACKET_HEADER_LEN + payload.len());
-    buf.resize(PACKET_HEADER_LEN, 0);
+    buf.put_u8(packet_type::DATA);
+    buf.put_u32_le(stream_id);
     buf.extend_from_slice(payload);
-    write_data_header(stream_id, &mut buf);
     buf.freeze()
-}
-
-pub fn encode_data_owned(stream_id: u32, payload: Bytes) -> Bytes {
-    encode_data(stream_id, &payload)
 }
 
 pub fn encode_continue(stream_id: u32, remaining: u32) -> Bytes {
@@ -346,13 +342,17 @@ pub fn encode_tunnel(stream_id: u32, capsules: &[u8]) -> Bytes {
 }
 
 pub fn encode_info(major: u8, minor: u8, extensions: &[ExtensionEntry]) -> Bytes {
-    let ext_bytes = encode_extensions(extensions);
-    let mut buf = BytesMut::with_capacity(7 + ext_bytes.len());
+    let ext_total: usize = extensions.iter().map(|e| 5 + e.payload.len()).sum();
+    let mut buf = BytesMut::with_capacity(7 + ext_total);
     buf.put_u8(packet_type::INFO);
     buf.put_u32_le(0);
     buf.put_u8(major);
     buf.put_u8(minor);
-    buf.extend_from_slice(&ext_bytes);
+    for ext in extensions {
+        buf.put_u8(ext.id);
+        buf.put_u32_le(ext.payload.len() as u32);
+        buf.extend_from_slice(&ext.payload);
+    }
     buf.freeze()
 }
 

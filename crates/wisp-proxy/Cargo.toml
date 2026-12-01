@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-bytes = { workspace = true }
+futures = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 socket2 = { workspace = true }
