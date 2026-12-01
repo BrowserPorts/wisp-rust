@@ -30,14 +30,16 @@
 use bytes::{BufMut, BytesMut};
 use futures::{FutureExt, SinkExt, StreamExt};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
+use tokio::task::JoinSet;
 use tokio_websockets::{ClientBuilder, Message, WebSocketStream};
 
+static MEASURING: AtomicBool = AtomicBool::new(false);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static OPS: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -211,12 +213,13 @@ async fn round_trips(
     payload: usize,
     mode: Mode,
     latencies: Arc<Mutex<Vec<u32>>>,
+    mut stop: watch::Receiver<bool>,
 ) {
     let mut w = ws(port).await;
     let body = vec![0x5au8; payload];
     let mut live: HashMap<u32, RoundTrip> = HashMap::new();
     let mut next_id = 1u32;
-    let mut local: Vec<u32> = Vec::with_capacity(1 << 16);
+    let mut local: Vec<u32> = Vec::with_capacity(1 << 12);
     let mut window = 0u32;
     let mut out: Vec<Message> = Vec::new();
     let mut open = |live: &mut HashMap<u32, RoundTrip>, out: &mut Vec<Message>, window: u32| {
@@ -235,8 +238,14 @@ async fn round_trips(
         );
     };
     loop {
-        let Some(Ok(m)) = w.next().await else { break };
-        let mut current = Some(m);
+        let first = tokio::select! {
+            _ = stop.changed() => break,
+            msg = w.next() => match msg {
+                Some(Ok(m)) => m,
+                _ => break,
+            },
+        };
+        let mut current = Some(first);
         // Handle everything already received, then flush once.
         while let Some(m) = current.take() {
             if m.is_binary() {
@@ -265,9 +274,11 @@ async fn round_trips(
                             s.received += p.len() - 5;
                             if s.received >= payload {
                                 s.received = 0;
-                                local.push(s.started.elapsed().as_micros() as u32);
-                                OPS.fetch_add(1, Relaxed);
-                                BYTES.fetch_add(payload as u64, Relaxed);
+                                if MEASURING.load(Relaxed) {
+                                    local.push(s.started.elapsed().as_micros() as u32);
+                                    OPS.fetch_add(1, Relaxed);
+                                    BYTES.fetch_add(payload as u64, Relaxed);
+                                }
                                 if mode.churns() {
                                     finished = true;
                                 } else if s.credit > 0 {
@@ -293,7 +304,9 @@ async fn round_trips(
                         // Only a stream still waiting on its echo was cut.
                         if live.remove(&id).is_some() =>
                     {
-                        ERRORS.fetch_add(1, Relaxed);
+                        if MEASURING.load(Relaxed) {
+                            ERRORS.fetch_add(1, Relaxed);
+                        }
                         if mode.churns() {
                             open(&mut live, &mut out, window);
                         }
@@ -308,15 +321,18 @@ async fn round_trips(
         }
         for m in out.drain(..) {
             if w.feed(m).await.is_err() {
-                return;
+                break;
             }
         }
-        if w.flush().await.is_err() {
-            return;
+        if w.flush().await.is_err() || *stop.borrow() {
+            break;
         }
-        if local.len() >= 4096 {
+        if local.len() >= 1024 {
             latencies.lock().unwrap().append(&mut local);
         }
+    }
+    if !local.is_empty() {
+        latencies.lock().unwrap().append(&mut local);
     }
 }
 
@@ -360,21 +376,43 @@ async fn main() {
     tokio::spawn(echo(listener, close_after));
 
     let latencies = Arc::new(Mutex::new(Vec::new()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut workers = JoinSet::new();
     for _ in 0..conns {
         let latencies = latencies.clone();
+        let stop = stop_rx.clone();
         match mode {
-            Mode::Bulk => drop(tokio::spawn(bulk(port, echo_port, streams, payload))),
-            Mode::RoundTrip | Mode::Churn | Mode::ChurnClientClose => drop(tokio::spawn(
-                round_trips(port, echo_port, streams, payload, mode, latencies),
-            )),
+            Mode::Bulk => {
+                workers.spawn(async move {
+                    tokio::select! {
+                        _ = async {
+                            let mut rx = stop;
+                            let _ = rx.changed().await;
+                        } => {}
+                        _ = bulk(port, echo_port, streams, payload) => {}
+                    }
+                });
+            }
+            Mode::RoundTrip | Mode::Churn | Mode::ChurnClientClose => {
+                workers.spawn(round_trips(
+                    port, echo_port, streams, payload, mode, latencies, stop,
+                ));
+            }
         }
     }
     tokio::time::sleep(Duration::from_secs(1)).await; // warm-up
     latencies.lock().unwrap().clear();
     let (bytes0, ops0, errors0) = (BYTES.load(Relaxed), OPS.load(Relaxed), ERRORS.load(Relaxed));
+    MEASURING.store(true, Relaxed);
     let started = Instant::now();
     tokio::time::sleep(Duration::from_secs(secs)).await;
     let elapsed = started.elapsed().as_secs_f64();
+    MEASURING.store(false, Relaxed);
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while workers.join_next().await.is_some() {}
+    })
+    .await;
     let bytes = BYTES.load(Relaxed) - bytes0;
     let ops = OPS.load(Relaxed) - ops0;
     let errors = ERRORS.load(Relaxed) - errors0;
@@ -389,10 +427,11 @@ async fn main() {
     };
     let name = args[1].as_str();
     println!(
-        "{name} c={conns} s={streams} p={payload}: {:.1} MiB/s {:.0} ops/s p50={}us p99={}us errors={errors}",
+        "{name} c={conns} s={streams} p={payload}: {:.1} MiB/s {:.0} ops/s p50={}us p95={}us p99={}us errors={errors}",
         bytes as f64 / elapsed / 1_048_576.0,
         ops as f64 / elapsed,
         percentile(0.5),
+        percentile(0.95),
         percentile(0.99),
     );
     std::process::exit(0);

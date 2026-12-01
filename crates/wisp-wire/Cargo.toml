@@ -11,7 +11,12 @@ bytes = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 hex = { workspace = true }
+
+[[bench]]
+name = "wire"
+harness = false
 
 [lints]
 workspace = true

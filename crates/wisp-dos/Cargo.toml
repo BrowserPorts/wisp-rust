@@ -15,5 +15,12 @@ redis = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "limiters"
+harness = false
+
 [lints]
 workspace = true

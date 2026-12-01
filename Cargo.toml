@@ -86,6 +86,7 @@ libc = "0.2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"
 tempfile = "3"
+criterion = { version = "0.5", default-features = false }
 
 # h3 0.0.8 (latest published 2025-05-06) only exposes Protocol::WEB_TRANSPORT
 # and Protocol::CONNECT_UDP. Master adds Protocol::WEBSOCKET (and CONNECT_IP)

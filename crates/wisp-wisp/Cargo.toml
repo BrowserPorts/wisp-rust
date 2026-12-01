@@ -10,5 +10,12 @@ repository.workspace = true
 bytes = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "framing"
+harness = false
+
 [lints]
 workspace = true

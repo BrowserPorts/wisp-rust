@@ -8,5 +8,12 @@ repository.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "ip_frag"
+harness = false
+
 [lints]
 workspace = true
