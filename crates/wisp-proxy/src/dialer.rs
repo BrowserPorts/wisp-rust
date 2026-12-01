@@ -132,7 +132,11 @@ pub fn interleave_families(addrs: &mut Vec<SocketAddr>, ipv6_first: bool) {
 pub fn connect_error_is_retryable(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
-        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::AddrInUse
+            | std::io::ErrorKind::Interrupted
     )
 }
 

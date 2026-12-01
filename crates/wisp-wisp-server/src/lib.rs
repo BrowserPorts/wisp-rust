@@ -12,19 +12,27 @@
 
 mod budget;
 mod connection;
+mod context;
+mod dial;
+mod egress;
+mod handshake;
+mod mux;
 mod proxy_control;
 mod stream;
 mod tunnel;
 mod udp;
 
+#[cfg(test)]
+mod tests;
+
 pub use budget::{buffered_bytes_total, set_max_buffered_bytes_total};
-pub use connection::{
-    serve_connection, ServerContext, ServerError, ServerOptions, TransportError, WispMessage,
-};
+pub use connection::serve_connection;
+pub use context::{ServerContext, ServerError, ServerOptions, TransportError};
+pub use dial::ConnectError;
+pub use egress::WispMessage;
 pub use proxy_control::{
     handle_proxy_control_text, EgressDialer, EgressIpBudget, EgressPlugin, EgressReport,
     EgressReportKind, EgressRoute, EgressSession, EgressSessionInit, ProxyConnectError,
     ProxyControlLimits, ProxyController, ProxyControllerTemplate,
 };
-pub use stream::ConnectError;
 pub use wisp_tun::TunnelService;

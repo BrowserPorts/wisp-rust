@@ -25,9 +25,9 @@ use tokio::net::TcpStream;
 use tracing::warn;
 
 use wisp_dos::{is_ip_budget_allowed, DosGuard};
-use wisp_proxy::HostPolicy;
+use wisp_proxy::{HostPolicy, NormalizedHost};
 
-use crate::stream::{connect_checked_tcp, ConnectError};
+use crate::dial::{connect_checked_normalized, connect_checked_tcp, ConnectError};
 
 /// Limits the control channel holds each client to. They come from the
 /// `[wisp.limits]` and `[wisp.rate_limit]` proxy-control keys, and the plugin
@@ -259,6 +259,47 @@ impl ProxyController {
             .bind_ip_budget(Arc::new(move |class: &str, burst: u64, window_ms: u64| {
                 is_ip_budget_allowed(&client_ip, class, burst, window_ms, &store)
             }));
+    }
+
+    /// Like [`Self::connect_tcp`], but reuses a destination that [`HostPolicy`]
+    /// has already normalized and authorized.
+    pub(crate) async fn connect_tcp_checked(
+        &self,
+        host: &NormalizedHost,
+        raw_host: &str,
+        port: u16,
+        policy: &HostPolicy,
+    ) -> Result<(TcpStream, Option<String>), ProxyConnectError> {
+        match self
+            .session
+            .route(raw_host, port)
+            .await
+            .map_err(ProxyConnectError::Refused)?
+        {
+            EgressRoute::Direct => {
+                Ok((connect_checked_normalized(host, port, policy).await?, None))
+            }
+            EgressRoute::Proxy { label, dialer } => {
+                let addrs = policy
+                    .resolve_checked(host, port)
+                    .await
+                    .map_err(|e| ProxyConnectError::Connect(ConnectError::Policy(e)))?;
+                let mut last = None;
+                for addr in addrs.into_iter().take(MAX_PROXIED_DIAL_ADDRS) {
+                    match dialer.dial(addr).await {
+                        Ok(stream) => return Ok((stream, Some(label))),
+                        Err(e) => last = Some(e),
+                    }
+                }
+                dialer.failed();
+                Err(ProxyConnectError::Tunnel {
+                    label,
+                    source: last.unwrap_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "no address to dial")
+                    }),
+                })
+            }
+        }
     }
 
     /// Open an upstream TCP connection for `host:port` the way the plugin

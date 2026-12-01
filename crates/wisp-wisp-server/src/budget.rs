@@ -10,7 +10,7 @@
 //! upstream, for egress) until a charge is dropped. The overshoot is at most
 //! one message per reader.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::Notify;
@@ -33,29 +33,31 @@ impl ByteBudget {
     }
 
     fn set_limit(&self, limit: usize) {
-        self.limit.store(limit.max(1), Ordering::SeqCst);
+        self.limit.store(limit.max(1), Ordering::Release);
+        fence(Ordering::SeqCst);
         self.room.notify_waiters();
     }
 
     pub(crate) fn has_room(&self) -> bool {
-        self.used.load(Ordering::SeqCst) < self.limit.load(Ordering::SeqCst)
+        self.used.load(Ordering::Acquire) < self.limit.load(Ordering::Relaxed)
     }
 
     pub(crate) fn used(&self) -> usize {
-        self.used.load(Ordering::SeqCst)
+        self.used.load(Ordering::Relaxed)
     }
 
     fn add(&self, bytes: usize) {
-        self.used.fetch_add(bytes, Ordering::SeqCst);
+        self.used.fetch_add(bytes, Ordering::Relaxed);
     }
 
     fn sub(&self, bytes: usize) {
-        let before = self.used.fetch_sub(bytes, Ordering::SeqCst);
+        let before = self.used.fetch_sub(bytes, Ordering::Release);
         let after = before.saturating_sub(bytes);
-        let limit = self.limit.load(Ordering::SeqCst);
+        let limit = self.limit.load(Ordering::Relaxed);
         // Waiters only wait while the budget is full, so only the release
-        // that frees it has to wake them.
+        // that frees it has to wake them (paired with the fence in `room`).
         if before >= limit && after < limit {
+            fence(Ordering::SeqCst);
             self.room.notify_waiters();
         }
     }
@@ -142,6 +144,7 @@ impl Budgets {
                     let own = connection.room.notified();
                     tokio::pin!(own);
                     own.as_mut().enable();
+                    fence(Ordering::SeqCst);
                     if self.has_room() {
                         return;
                     }
@@ -151,6 +154,7 @@ impl Budgets {
                     }
                 }
                 None => {
+                    fence(Ordering::SeqCst);
                     if self.has_room() {
                         return;
                     }

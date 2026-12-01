@@ -27,7 +27,8 @@ use wisp_ip::{close_reason, encode_capsules, parse_capsules, Capsule, Negotiated
 use wisp_tun::{credential_may_open, OpenError, OpenRequest, Opened, TunnelHandle, TunnelService};
 use wisp_wisp::{encode_close, encode_data, encode_tunnel};
 
-use crate::connection::{EgressSender, ServerContext, ServerError, WispMessage};
+use crate::context::{ServerContext, ServerError};
+use crate::egress::{EgressSender, WispMessage};
 
 /// What the connection loop hears back from tunnel tasks.
 pub(crate) enum TunnelEvent {
@@ -107,8 +108,7 @@ impl Tunnels {
     /// the client must wait for the confirmation.
     pub(crate) fn data(&self, stream_id: u32, payload: Bytes) {
         if let Some(Slot::Open { handle, .. }) = self.slots.get(&stream_id) {
-            let outcome = handle.forward(payload);
-            tracing::trace!(stream_id, ?outcome, "wisp: tunnel packet");
+            let _ = handle.forward(payload);
         }
     }
 
