@@ -5,7 +5,8 @@
 //! only restrict the options it is applied to, never widen them, so every list
 //! combines with its base by union (blacklists) or intersection (whitelists).
 
-use crate::{parse_cidr, prefix_match, Cidr, HostPortRule};
+use crate::cidr::{parse_cidr, prefix_match, Cidr};
+use crate::HostPortRule;
 
 /// Trims, strips one trailing dot and lowercases a hostname, returning `None`
 /// for anything that is not a syntactically valid DNS name. Empty labels (a

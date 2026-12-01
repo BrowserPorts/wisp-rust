@@ -143,7 +143,6 @@ max_bytes                = 8192
 timeout_ms               = 250
 allow_h2c                = false   # plain HTTP/2 prior knowledge (no TLS)
 allow_tls_without_alpn   = true
-allow_quic_initial       = false                                                        
 
 [wisp.proxy]
 force_proxy = false
