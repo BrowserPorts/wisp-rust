@@ -247,9 +247,7 @@ impl Browser {
                 Output::Carrier(Transmit::WtDatagram(d)) => {
                     assert!(d.len() <= CHROME_MAX_DATAGRAM, "{} bytes", d.len());
                     self.datagram_sizes.push(d.len());
-                    self.session
-                        .send_datagram(Bytes::from(d))
-                        .expect("send datagram");
+                    self.session.send_datagram(d).expect("send datagram");
                 }
                 Output::Carrier(Transmit::WtUniOpen { tunnel_id, prelude }) => {
                     let mut s = timeout(STEP, self.session.open_uni())

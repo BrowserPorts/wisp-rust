@@ -14,7 +14,7 @@ fn events(m: &mut Mux) -> Vec<MuxEvent> {
 
 fn ws(t: &Transmit) -> WispPacket {
     match t {
-        Transmit::Ws(b) => parse_packet(Bytes::copy_from_slice(b)).unwrap(),
+        Transmit::Ws(b) => parse_packet(b.clone()).unwrap(),
         other => panic!("expected a WebSocket message, got {other:?}"),
     }
 }
@@ -298,7 +298,7 @@ fn webtransport_splits_to_the_live_datagram_limit() {
     let mut server = Reassembler::new(1500);
     let mut check = |m: &mut Mux, packet: &[u8], limit: usize, pieces: usize| {
         assert!(m.send_packet(0, id, packet));
-        let ds: Vec<Vec<u8>> = transmits(m)
+        let ds: Vec<Bytes> = transmits(m)
             .into_iter()
             .map(|t| match t {
                 Transmit::WtDatagram(d) => d,

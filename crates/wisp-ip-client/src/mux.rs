@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use wisp_ip::capsule::want;
 use wisp_ip::frag::{self, FragHeader, Reassembled, Reassembler, REASSEMBLY_TIMEOUT_MS};
 use wisp_ip::info::{flags, ClientInfo, InfoError, Negotiated, ServerInfo};
@@ -83,16 +83,16 @@ impl Carrier {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transmit {
     /// One binary WebSocket message (one Wisp v2 packet).
-    Ws(Vec<u8>),
+    Ws(Bytes),
     /// Bytes for the wisp-wt control bidi: whole frames, back to back.
-    WtControl(Vec<u8>),
+    WtControl(Bytes),
     /// One WebTransport datagram.
-    WtDatagram(Vec<u8>),
+    WtDatagram(Bytes),
     /// Open the uni stream that carries `tunnel_id`'s packets to the relay
     /// and write `prelude` on it as a write of its own, before any chunk.
     WtUniOpen { tunnel_id: u32, prelude: [u8; 4] },
     /// One `[length:u16][packet]` chunk for `tunnel_id`'s uni stream.
-    WtUniChunk { tunnel_id: u32, chunk: Vec<u8> },
+    WtUniChunk { tunnel_id: u32, chunk: Bytes },
     /// Finish `tunnel_id`'s uni stream.
     WtUniFinish { tunnel_id: u32 },
     /// End the connection.
@@ -233,13 +233,13 @@ struct MuxTunnel {
     uni_open: bool,
     /// Until when the uni stream holds its packets (see [`UNI_PRELUDE_GAP_MS`]).
     uni_hold_until: Option<u64>,
-    uni_held: VecDeque<Vec<u8>>,
+    uni_held: VecDeque<Bytes>,
     /// An `ERROR` capsule waiting for the CLOSE it explains.
     error: Option<(u16, String)>,
 }
 
 struct UniIn {
-    buf: Vec<u8>,
+    buf: BytesMut,
     tunnel_id: Option<u32>,
     /// A stream for no tunnel of ours: read and thrown away.
     ignored: bool,
@@ -255,7 +255,7 @@ pub struct Mux {
     negotiated: Option<Negotiated>,
     tunnels: BTreeMap<u32, MuxTunnel>,
     next_id: u32,
-    control: Vec<u8>,
+    control: BytesMut,
     uni_in: BTreeMap<u64, UniIn>,
     max_datagram_size: usize,
     reassembly_check: Option<u64>,
@@ -277,7 +277,7 @@ impl Mux {
             negotiated: None,
             tunnels: BTreeMap::new(),
             next_id: 1,
-            control: Vec::new(),
+            control: BytesMut::new(),
             uni_in: BTreeMap::new(),
             max_datagram_size: 0,
             reassembly_check: None,
@@ -342,9 +342,8 @@ impl Mux {
                     id: EXTENSION_ID,
                     payload: Bytes::from(self.client_entry().encode()),
                 };
-                self.transmits.push_back(Transmit::WtControl(
-                    wisp_wire::encode_info_frame(&[entry]).to_vec(),
-                ));
+                self.transmits
+                    .push_back(Transmit::WtControl(wisp_wire::encode_info_frame(&[entry])));
                 self.phase = Phase::WtAwaitInfo;
             }
         }
@@ -454,9 +453,8 @@ impl Mux {
                             id: EXTENSION_ID,
                             payload: Bytes::from(self.client_entry().encode()),
                         };
-                        self.transmits.push_back(Transmit::Ws(
-                            wisp_wisp::encode_info(2, 0, &[entry]).to_vec(),
-                        ));
+                        self.transmits
+                            .push_back(Transmit::Ws(wisp_wisp::encode_info(2, 0, &[entry])));
                         self.negotiated = Some(neg);
                         self.phase = Phase::WsAwaitContinue;
                     }
@@ -464,7 +462,7 @@ impl Mux {
                         // Answer the INFO so the server's handshake completes
                         // cleanly, then leave.
                         self.transmits
-                            .push_back(Transmit::Ws(wisp_wisp::encode_info(2, 0, &[]).to_vec()));
+                            .push_back(Transmit::Ws(wisp_wisp::encode_info(2, 0, &[])));
                         self.unsupported(why);
                     }
                 }
@@ -536,7 +534,8 @@ impl Mux {
             if self.control.len() < 4 + len {
                 return;
             }
-            let body: Vec<u8> = self.control.drain(..4 + len).skip(4).collect();
+            let mut body = self.control.split_to(4 + len);
+            body.advance(4);
             self.on_wt_frame(now_ms, body[0], &body[1..]);
             if self.phase == Phase::Done {
                 return;
@@ -657,7 +656,7 @@ impl Mux {
             return;
         }
         let entry = self.uni_in.entry(stream).or_insert_with(|| UniIn {
-            buf: Vec::new(),
+            buf: BytesMut::new(),
             tunnel_id: None,
             ignored: false,
         });
@@ -667,14 +666,10 @@ impl Mux {
         entry.buf.extend_from_slice(bytes);
         let mut packets = Vec::new();
         let mut ignore = false;
-        while let Some(id) = entry.tunnel_id.or_else(|| {
-            (entry.buf.len() >= 4).then(|| {
-                let id =
-                    u32::from_le_bytes([entry.buf[0], entry.buf[1], entry.buf[2], entry.buf[3]]);
-                entry.buf.drain(..4);
-                id
-            })
-        }) {
+        while let Some(id) = entry
+            .tunnel_id
+            .or_else(|| (entry.buf.len() >= 4).then(|| entry.buf.get_u32_le()))
+        {
             entry.tunnel_id = Some(id);
             let accepts = self
                 .tunnels
@@ -693,13 +688,13 @@ impl Mux {
             if entry.buf.len() < 2 + len {
                 break;
             }
-            let packet = entry.buf[2..2 + len].to_vec();
-            entry.buf.drain(..2 + len);
+            entry.buf.advance(2);
+            let packet = entry.buf.split_to(len).to_vec();
             packets.push((id, packet));
         }
         if ignore || entry.buf.len() > MAX_UNI_BUFFER {
             entry.ignored = true;
-            entry.buf = Vec::new();
+            entry.buf.clear();
         }
         for (id, packet) in packets {
             self.deliver(id, packet);
@@ -756,10 +751,12 @@ impl Mux {
         }
         let body = encode_capsules(&capsules);
         let tx = match self.carrier {
-            Some(Carrier::WebSocket) => Transmit::Ws(wisp_wisp::encode_tunnel(id, &body).to_vec()),
-            _ => Transmit::WtControl(
-                wisp_wire::encode_tunnel_frame(frame_type::TUNNEL_OPEN, id, &body).to_vec(),
-            ),
+            Some(Carrier::WebSocket) => Transmit::Ws(wisp_wisp::encode_tunnel(id, &body)),
+            _ => Transmit::WtControl(wisp_wire::encode_tunnel_frame(
+                frame_type::TUNNEL_OPEN,
+                id,
+                &body,
+            )),
         };
         self.transmits.push_back(tx);
         self.tunnels.insert(
@@ -805,14 +802,14 @@ impl Mux {
         match self.carrier {
             Some(Carrier::WebSocket) => self
                 .transmits
-                .push_back(Transmit::Ws(wisp_wisp::encode_close(id, reason).to_vec())),
+                .push_back(Transmit::Ws(wisp_wisp::encode_close(id, reason))),
             Some(Carrier::WebTransport { .. }) => {
                 if t.uni_open {
                     self.transmits
                         .push_back(Transmit::WtUniFinish { tunnel_id: id });
                 }
                 self.transmits.push_back(Transmit::WtControl(
-                    wisp_wire::encode_tunnel_close_frame(id, reason).to_vec(),
+                    wisp_wire::encode_tunnel_close_frame(id, reason),
                 ));
             }
             None => {}
@@ -961,7 +958,7 @@ impl Mux {
         match carrier {
             Some(Carrier::WebSocket) => {
                 self.transmits
-                    .push_back(Transmit::Ws(wisp_wisp::encode_data(id, packet).to_vec()));
+                    .push_back(Transmit::Ws(wisp_wisp::encode_data(id, packet)));
             }
             Some(Carrier::WebTransport { .. }) if t.datagrams => {
                 let room = room.unwrap_or(0);
@@ -983,20 +980,22 @@ impl Mux {
                     datagram_class::NORMAL
                 };
                 for (header, range) in pieces {
-                    let mut d = Vec::with_capacity(DATAGRAM_HEADER + 3 + range.len());
-                    d.push(class);
-                    d.push(datagram_kind::IP);
+                    let mut hdr = [0u8; frag::PIECE_HEADER_LEN];
+                    let hdr_len = header.write_to(&mut hdr);
+                    let mut d = BytesMut::with_capacity(DATAGRAM_HEADER + hdr_len + range.len());
+                    d.extend_from_slice(&[class, datagram_kind::IP]);
                     d.extend_from_slice(&id.to_le_bytes());
-                    header.encode(&mut d);
+                    d.extend_from_slice(&hdr[..hdr_len]);
                     d.extend_from_slice(&packet[range]);
                     self.stats.datagrams_out += 1;
-                    self.transmits.push_back(Transmit::WtDatagram(d));
+                    self.transmits.push_back(Transmit::WtDatagram(d.freeze()));
                 }
             }
             Some(Carrier::WebTransport { .. }) => {
-                let mut chunk = Vec::with_capacity(2 + packet.len());
+                let mut chunk = BytesMut::with_capacity(2 + packet.len());
                 chunk.extend_from_slice(&(packet.len() as u16).to_le_bytes());
                 chunk.extend_from_slice(packet);
+                let chunk = chunk.freeze();
                 match t.uni_hold_until {
                     Some(until) if now_ms < until => {
                         if t.uni_held.len() >= MAX_UNI_HELD {

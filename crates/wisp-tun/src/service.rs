@@ -13,9 +13,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use wisp_config::TunnelReject;
-use wisp_dos::{
-    is_tunnel_flow_open_allowed, is_tunnel_packet_allowed, ConnectionDosGuard, DosGuard,
-};
+use wisp_dos::{ConnectionDosGuard, DosGuard, PreparedTunnelLimiter};
 use wisp_ip::capsule::{error_code, want, FOREVER};
 use wisp_ip::info::flags;
 use wisp_ip::packet::{proto, Fragment, PacketInfo};
@@ -314,11 +312,17 @@ impl TunnelService {
     }
 
     fn reattach(&self, mut tunnel: Tunnel, req: &OpenRequest) -> Opened {
-        {
-            let mut attach = tunnel.shared.attach.lock();
-            attach.client_ip = req.client_ip.clone();
-            attach.policy = req.policy.clone();
-        }
+        let attachment = Arc::new(Attachment {
+            client_ip: req.client_ip.clone(),
+            policy: req.policy.clone(),
+            limiter: PreparedTunnelLimiter::new(
+                &req.client_ip,
+                &tunnel.shared.meter,
+                &self.cfg.limits,
+                &self.dos,
+            ),
+        });
+        *tunnel.shared.attach.lock() = attachment;
         let token = random_token();
         *tunnel.shared.token.lock() = Some(token);
         tunnel.steal = CancellationToken::new();
@@ -383,6 +387,7 @@ impl Drop for Lease {
 struct Attachment {
     client_ip: String,
     policy: Arc<HostPolicy>,
+    limiter: PreparedTunnelLimiter,
 }
 
 struct Shared {
@@ -390,12 +395,11 @@ struct Shared {
     cfg: Arc<TunnelConfig>,
     lease: Lease,
     principal: Option<String>,
-    attach: Mutex<Attachment>,
+    attach: Mutex<Arc<Attachment>>,
     flows: Mutex<FlowTable>,
     to_network: mpsc::Sender<Bytes>,
     replies: mpsc::Sender<Bytes>,
     meter: ConnectionDosGuard,
-    dos: Arc<DosGuard>,
     token: Mutex<Option<ResumeToken>>,
     store: Arc<ResumeStore>,
     _device: DeviceGuard,
@@ -435,20 +439,27 @@ impl Tunnel {
         token: Option<ResumeToken>,
     ) -> Self {
         let (replies, replies_rx) = mpsc::channel(REPLY_QUEUE);
+        let meter = ConnectionDosGuard::new();
+        let attach = Arc::new(Attachment {
+            client_ip: req.client_ip.clone(),
+            policy: req.policy.clone(),
+            limiter: PreparedTunnelLimiter::new(
+                &req.client_ip,
+                &meter,
+                &service.cfg.limits,
+                &service.dos,
+            ),
+        });
         let shared = Arc::new(Shared {
             id,
             cfg: service.cfg.clone(),
             lease,
             principal: req.principal.clone(),
-            attach: Mutex::new(Attachment {
-                client_ip: req.client_ip.clone(),
-                policy: req.policy.clone(),
-            }),
+            attach: Mutex::new(attach),
             flows: Mutex::new(FlowTable::new(service.cfg.max_flows as usize)),
             to_network: device.to_network,
             replies,
-            meter: ConnectionDosGuard::new(),
-            dos: service.dos.clone(),
+            meter,
             token: Mutex::new(token),
             store: service.store.clone(),
             _device: device.guard,
@@ -584,17 +595,8 @@ impl TunnelHandle {
 
 impl Shared {
     fn forward(&self, packet: Bytes) -> Outcome {
-        let (client_ip, policy) = {
-            let a = self.attach.lock();
-            (a.client_ip.clone(), a.policy.clone())
-        };
-        if !is_tunnel_packet_allowed(
-            &client_ip,
-            &self.meter,
-            &self.cfg.limits,
-            packet.len() as u64,
-            &self.dos,
-        ) {
+        let attach = self.attach.lock().clone();
+        if !attach.limiter.allow_packet(packet.len() as u64) {
             return Outcome::Dropped(DropReason::RateLimited);
         }
         if packet.len() > usize::from(self.cfg.max_packet) {
@@ -617,10 +619,15 @@ impl Shared {
             return Outcome::Dropped(DropReason::Spoofed);
         }
         let now = Instant::now();
+        let attr_enabled = tracing::enabled!(target: ATTRIBUTION, tracing::Level::INFO);
         {
             let mut flows = self.flows.lock();
-            let expired = flows.maybe_sweep(now);
-            self.log_closed(&expired);
+            if attr_enabled {
+                let expired = flows.maybe_sweep(now);
+                self.log_closed(&expired);
+            } else {
+                flows.maybe_sweep_quiet(now);
+            }
             if let Some(related) = related_outbound(&flows, &info) {
                 if !related {
                     return Outcome::Dropped(DropReason::NoFlow);
@@ -629,7 +636,7 @@ impl Shared {
                 let key = FlowKey::outbound(&info);
                 if !flows.touch_out(&key, &info, packet.len(), now) {
                     let to_gateway = self.is_gateway(info.dst);
-                    match policy::new_flow(&self.cfg, &policy, &info, to_gateway) {
+                    match policy::new_flow(&self.cfg, &attach.policy, &info, to_gateway) {
                         Verdict::Forward => {}
                         Verdict::Drop(_) => return Outcome::Dropped(DropReason::NotForwarded),
                         Verdict::Refuse(why) => {
@@ -646,27 +653,34 @@ impl Shared {
                             return Outcome::Refused;
                         }
                     }
-                    let (room, expired) = flows.make_room(now);
-                    self.log_closed(&expired);
+                    let room = if attr_enabled {
+                        let (room, expired) = flows.make_room(now);
+                        self.log_closed(&expired);
+                        room
+                    } else {
+                        flows.make_room_quiet(now)
+                    };
                     if !room {
                         return Outcome::Dropped(DropReason::FlowLimit);
                     }
-                    if !is_tunnel_flow_open_allowed(&self.meter, &self.cfg.limits) {
+                    if !attach.limiter.allow_flow_open() {
                         return Outcome::Dropped(DropReason::FlowRate);
                     }
                     flows.insert(key, packet.len(), now);
-                    tracing::info!(
-                        target: ATTRIBUTION,
-                        tunnel = self.id,
-                        principal = self.principal.as_deref().unwrap_or("-"),
-                        client_ip = %client_ip,
-                        proto = info.protocol,
-                        src = %info.src,
-                        sport = info.src_port,
-                        dst = %info.dst,
-                        dport = info.dst_port,
-                        "flow opened"
-                    );
+                    if attr_enabled {
+                        tracing::info!(
+                            target: ATTRIBUTION,
+                            tunnel = self.id,
+                            principal = self.principal.as_deref().unwrap_or("-"),
+                            client_ip = %attach.client_ip,
+                            proto = info.protocol,
+                            src = %info.src,
+                            sport = info.src_port,
+                            dst = %info.dst,
+                            dport = info.dst_port,
+                            "flow opened"
+                        );
+                    }
                 }
             }
         }
@@ -780,6 +794,9 @@ impl Shared {
     }
 
     fn log_closed(&self, flows: &[(FlowKey, Flow)]) {
+        if flows.is_empty() || !tracing::enabled!(target: ATTRIBUTION, tracing::Level::INFO) {
+            return;
+        }
         for (key, flow) in flows {
             tracing::info!(
                 target: ATTRIBUTION,
@@ -802,9 +819,11 @@ impl Shared {
 
 impl std::ops::Drop for Shared {
     fn drop(&mut self) {
-        let flows = self.flows.get_mut().drain();
-        self.log_closed(&flows);
-        tracing::info!(target: ATTRIBUTION, tunnel = self.id, "tunnel closed");
+        if tracing::enabled!(target: ATTRIBUTION, tracing::Level::INFO) {
+            let flows = self.flows.get_mut().drain();
+            self.log_closed(&flows);
+            tracing::info!(target: ATTRIBUTION, tunnel = self.id, "tunnel closed");
+        }
     }
 }
 

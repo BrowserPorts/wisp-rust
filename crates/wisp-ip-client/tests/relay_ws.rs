@@ -90,9 +90,7 @@ async fn flush(u: &mut Uplink, c: &mut Conn) -> (Vec<Vec<u8>>, Vec<Event>) {
         match o {
             Output::Carrier(Transmit::Ws(b)) => {
                 if let Some(tx) = c.to_server.as_mut() {
-                    tx.send(Ok(WispMessage::Binary(Bytes::from(b))))
-                        .await
-                        .unwrap();
+                    tx.send(Ok(WispMessage::Binary(b))).await.unwrap();
                 }
             }
             Output::Carrier(Transmit::Close) => c.to_server = None,

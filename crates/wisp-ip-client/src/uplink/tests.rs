@@ -1,7 +1,6 @@
 use super::*;
 use crate::ether::parse_frame;
 use crate::testutil::*;
-use bytes::Bytes;
 use wisp_ip::parse_capsules;
 use wisp_wisp::{parse_packet, WispPacket};
 
@@ -33,7 +32,7 @@ fn drain(u: &mut Uplink) -> Drained {
     let mut d = Drained::default();
     while let Some(o) = u.poll_output() {
         match o {
-            Output::Carrier(Transmit::Ws(b)) => d.ws.push(parse_packet(Bytes::from(b)).unwrap()),
+            Output::Carrier(Transmit::Ws(b)) => d.ws.push(parse_packet(b).unwrap()),
             Output::Carrier(Transmit::Close) => d.close = true,
             Output::Carrier(other) => panic!("unexpected {other:?}"),
             Output::Wire(f) => d.wire.push(f),

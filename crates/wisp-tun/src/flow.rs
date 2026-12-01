@@ -190,6 +190,15 @@ impl FlowTable {
         (self.flows.len() < self.cap, expired)
     }
 
+    /// Like [`Self::make_room`], but drops expired flows in-place without
+    /// collecting them when attribution logging is disabled.
+    pub fn make_room_quiet(&mut self, now: Instant) -> bool {
+        if self.flows.len() >= self.cap {
+            self.sweep_quiet(now);
+        }
+        self.flows.len() < self.cap
+    }
+
     pub fn insert(&mut self, key: FlowKey, bytes: usize, now: Instant) {
         self.flows.insert(
             key,
@@ -222,17 +231,25 @@ impl FlowTable {
         self.sweep(now)
     }
 
+    /// Like [`Self::maybe_sweep`], dropping idle flows in-place without
+    /// allocating a `Vec`.
+    pub fn maybe_sweep_quiet(&mut self, now: Instant) {
+        if now.duration_since(self.last_sweep) >= SWEEP_EVERY {
+            self.sweep_quiet(now);
+        }
+    }
+
     fn sweep(&mut self, now: Instant) -> Vec<(FlowKey, Flow)> {
         self.last_sweep = now;
-        let idle: Vec<FlowKey> = self
-            .flows
-            .iter()
-            .filter(|(k, f)| now.duration_since(f.last) >= f.idle_limit(k.protocol))
-            .map(|(k, _)| *k)
-            .collect();
-        idle.into_iter()
-            .filter_map(|k| self.flows.remove(&k).map(|f| (k, f)))
+        self.flows
+            .extract_if(|k, f| now.duration_since(f.last) >= f.idle_limit(k.protocol))
             .collect()
+    }
+
+    fn sweep_quiet(&mut self, now: Instant) {
+        self.last_sweep = now;
+        self.flows
+            .retain(|k, f| now.duration_since(f.last) < f.idle_limit(k.protocol));
     }
 
     /// Every flow, for the attribution log when the tunnel ends.
