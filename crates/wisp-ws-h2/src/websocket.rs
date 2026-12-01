@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
@@ -15,27 +16,57 @@ use tracing::debug;
 use wisp_wisp_server::{serve_connection, ServerContext, ServerError, WispMessage};
 
 const ACTOR_CHANNEL_CAPACITY: usize = 16;
-/// Inbound batches read ahead of the Wisp driver. Kept small and capped by
-/// bytes too, so read-ahead stays within a few frames per connection: the
-/// driver stops reading when its upload budget is full, and the socket must
-/// stop being read soon after.
 const INBOUND_CHANNEL_CAPACITY: usize = 2;
 const INBOUND_BATCH_CAPACITY: usize = 64;
 const INBOUND_BATCH_BYTES: usize = 64 * 1024;
 const OUTBOUND_BATCH_CAPACITY: usize = 64;
-/// `idle_timeout_ms` when it is unset.
 const DEFAULT_IDLE_TIMEOUT_MS: u64 = 120_000;
-/// How long a closing connection waits for the actor before aborting it.
 const ACTOR_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
-type WriteReply = Result<Vec<WispMessage>, String>;
-
 enum WebSocketCommand {
-    Write {
-        messages: Vec<WispMessage>,
-        reply: oneshot::Sender<WriteReply>,
-    },
+    Write(Vec<WispMessage>),
     Close(oneshot::Sender<Result<(), String>>),
+}
+
+#[derive(Default)]
+struct SharedSinkState {
+    recycle: Mutex<Vec<Vec<WispMessage>>>,
+    actor_error: Mutex<Option<String>>,
+}
+
+impl SharedSinkState {
+    fn pop_batch(&self) -> Vec<WispMessage> {
+        self.recycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(OUTBOUND_BATCH_CAPACITY))
+    }
+
+    fn push_batch(&self, mut batch: Vec<WispMessage>) {
+        batch.clear();
+        let mut pool = self
+            .recycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pool.len() < 4 {
+            pool.push(batch);
+        }
+    }
+
+    fn set_error(&self, error: String) {
+        *self
+            .actor_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.actor_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
 }
 
 #[derive(Debug)]
@@ -52,22 +83,26 @@ impl std::error::Error for WebSocketActorError {}
 struct ActorSink {
     sender: PollSender<WebSocketCommand>,
     pending: Vec<WispMessage>,
-    write_ack: Option<oneshot::Receiver<WriteReply>>,
+    shared: Arc<SharedSinkState>,
     close_ack: Option<oneshot::Receiver<Result<(), String>>>,
 }
 
 impl ActorSink {
-    fn new(sender: mpsc::Sender<WebSocketCommand>) -> Self {
+    fn new(sender: mpsc::Sender<WebSocketCommand>, shared: Arc<SharedSinkState>) -> Self {
+        let pending = shared.pop_batch();
         Self {
             sender: PollSender::new(sender),
-            pending: Vec::with_capacity(OUTBOUND_BATCH_CAPACITY),
-            write_ack: None,
+            pending,
+            shared,
             close_ack: None,
         }
     }
 
-    fn actor_stopped() -> WebSocketActorError {
-        WebSocketActorError("websocket transport actor stopped".into())
+    fn actor_err(&self) -> WebSocketActorError {
+        self.shared
+            .take_error()
+            .map(|e| WebSocketActorError(e.into_boxed_str()))
+            .unwrap_or_else(|| WebSocketActorError("websocket transport actor stopped".into()))
     }
 
     fn map_close_reply(
@@ -76,42 +111,26 @@ impl ActorSink {
         match reply {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(WebSocketActorError(error.into_boxed_str())),
-            Err(_) => Err(Self::actor_stopped()),
-        }
-    }
-
-    fn poll_write_ack(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), WebSocketActorError>> {
-        let Some(ack) = self.write_ack.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        let reply = ready!(Pin::new(ack).poll(cx));
-        self.write_ack = None;
-        match reply {
-            Ok(Ok(messages)) => {
-                self.pending = messages;
-                Poll::Ready(Ok(()))
-            }
-            Ok(Err(error)) => Poll::Ready(Err(WebSocketActorError(error.into_boxed_str()))),
-            Err(_) => Poll::Ready(Err(Self::actor_stopped())),
+            Err(_) => Err(WebSocketActorError(
+                "websocket transport actor stopped".into(),
+            )),
         }
     }
 
     fn poll_dispatch(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), WebSocketActorError>> {
-        ready!(self.poll_write_ack(cx))?;
+        if let Some(err) = self.shared.take_error() {
+            return Poll::Ready(Err(WebSocketActorError(err.into_boxed_str())));
+        }
         if self.pending.is_empty() {
             return Poll::Ready(Ok(()));
         }
-        ready!(Pin::new(&mut self.sender).poll_ready(cx)).map_err(|_| Self::actor_stopped())?;
-        let (tx, rx) = oneshot::channel();
-        let messages = std::mem::take(&mut self.pending);
+        ready!(Pin::new(&mut self.sender).poll_ready(cx)).map_err(|_| self.actor_err())?;
+        let next_batch = self.shared.pop_batch();
+        let messages = std::mem::replace(&mut self.pending, next_batch);
         Pin::new(&mut self.sender)
-            .start_send(WebSocketCommand::Write {
-                messages,
-                reply: tx,
-            })
-            .map_err(|_| Self::actor_stopped())?;
-        self.write_ack = Some(rx);
-        self.poll_write_ack(cx)
+            .start_send(WebSocketCommand::Write(messages))
+            .map_err(|_| self.actor_err())?;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -119,7 +138,9 @@ impl Sink<WispMessage> for ActorSink {
     type Error = WebSocketActorError;
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        ready!(self.poll_write_ack(cx))?;
+        if let Some(err) = self.shared.take_error() {
+            return Poll::Ready(Err(WebSocketActorError(err.into_boxed_str())));
+        }
         if self.pending.len() < OUTBOUND_BATCH_CAPACITY {
             Poll::Ready(Ok(()))
         } else {
@@ -142,11 +163,11 @@ impl Sink<WispMessage> for ActorSink {
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         if self.close_ack.is_none() {
             ready!(self.as_mut().poll_flush(cx))?;
-            ready!(Pin::new(&mut self.sender).poll_ready(cx)).map_err(|_| Self::actor_stopped())?;
+            ready!(Pin::new(&mut self.sender).poll_ready(cx)).map_err(|_| self.actor_err())?;
             let (tx, rx) = oneshot::channel();
             Pin::new(&mut self.sender)
                 .start_send(WebSocketCommand::Close(tx))
-                .map_err(|_| Self::actor_stopped())?;
+                .map_err(|_| self.actor_err())?;
             self.close_ack = Some(rx);
         }
         let reply = ready!(Pin::new(
@@ -234,24 +255,24 @@ where
 async fn handle_command<T>(
     websocket: &mut WebSocketStream<T>,
     command: Option<WebSocketCommand>,
+    shared: &SharedSinkState,
 ) -> bool
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     match command {
-        Some(WebSocketCommand::Write {
-            mut messages,
-            reply,
-        }) => match flush_batch(websocket, &mut messages).await {
-            Ok(()) => {
-                let _ = reply.send(Ok(messages));
-                true
+        Some(WebSocketCommand::Write(mut messages)) => {
+            match flush_batch(websocket, &mut messages).await {
+                Ok(()) => {
+                    shared.push_batch(messages);
+                    true
+                }
+                Err(error) => {
+                    shared.set_error(error.to_string());
+                    false
+                }
             }
-            Err(error) => {
-                let _ = reply.send(Err(error.to_string()));
-                false
-            }
-        },
+        }
         Some(WebSocketCommand::Close(reply)) => {
             let result = websocket.close().await.map_err(|error| error.to_string());
             let _ = reply.send(result);
@@ -264,6 +285,7 @@ where
 async fn send_incoming_batch<T>(
     websocket: &mut WebSocketStream<T>,
     commands: &mut mpsc::Receiver<WebSocketCommand>,
+    shared: &SharedSinkState,
     incoming: &mpsc::Sender<Vec<WispMessage>>,
     messages: Vec<WispMessage>,
 ) -> bool
@@ -275,7 +297,7 @@ where
         tokio::select! {
             biased;
             command = commands.recv() => {
-                if !handle_command(websocket, command).await {
+                if !handle_command(websocket, command, shared).await {
                     return false;
                 }
             }
@@ -290,9 +312,6 @@ where
     }
 }
 
-/// Liveness of a WebSocket. Any frame from the client, pongs included, counts
-/// as activity. After half the idle limit with nothing heard the server
-/// pings; a client that answers nothing for the whole limit is dropped.
 struct Liveness {
     idle: Duration,
     last_heard: tokio::time::Instant,
@@ -322,6 +341,7 @@ impl Liveness {
 async fn drive_actor<T>(
     mut websocket: WebSocketStream<T>,
     mut commands: mpsc::Receiver<WebSocketCommand>,
+    shared: Arc<SharedSinkState>,
     incoming: mpsc::Sender<Vec<WispMessage>>,
     idle: Duration,
 ) -> Result<(), tokio_websockets::Error>
@@ -336,7 +356,7 @@ where
         tokio::select! {
             biased;
             command = commands.recv() => {
-                if !handle_command(&mut websocket, command).await {
+                if !handle_command(&mut websocket, command, &shared).await {
                     return Ok(());
                 }
             }
@@ -348,8 +368,6 @@ where
                     return Ok(());
                 }
                 if quiet >= liveness.idle / 2 {
-                    // A peer that stopped reading never lets this through; the
-                    // driver's write timeout then ends the connection.
                     websocket.send(Message::ping(Bytes::new())).await?;
                 }
             }
@@ -393,11 +411,9 @@ where
                     }
                 }
                 if !messages.is_empty() {
-                    if !send_incoming_batch(&mut websocket, &mut commands, &incoming, messages).await {
+                    if !send_incoming_batch(&mut websocket, &mut commands, &shared, &incoming, messages).await {
                         return Ok(());
                     }
-                    // Time spent waiting on the driver is not the client's
-                    // silence.
                     liveness.heard();
                 }
                 if let Some(result) = terminal {
@@ -424,15 +440,20 @@ where
     );
     let (command_tx, command_rx) = mpsc::channel(ACTOR_CHANNEL_CAPACITY);
     let (incoming_tx, incoming_rx) = mpsc::channel(INBOUND_CHANNEL_CAPACITY);
-    let mut actor = tokio::spawn(drive_actor(websocket, command_rx, incoming_tx, idle));
+    let shared = Arc::new(SharedSinkState::default());
+    let mut actor = tokio::spawn(drive_actor(
+        websocket,
+        command_rx,
+        shared.clone(),
+        incoming_tx,
+        idle,
+    ));
     let result = serve_connection(
-        ActorSink::new(command_tx),
+        ActorSink::new(command_tx, shared),
         ActorStream::new(incoming_rx),
         server_ctx,
     )
     .await;
-    // The actor ends once the driver drops its channels, unless it is stuck
-    // writing to a client that stopped reading.
     match tokio::time::timeout(ACTOR_STOP_TIMEOUT, &mut actor).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(error))) => debug!(%error, "websocket transport actor ended with error"),
@@ -450,24 +471,21 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn actor_sink_dispatches_one_acknowledged_batch() {
+    async fn actor_sink_pipelines_and_recycles_batches() {
         let (command_tx, mut command_rx) = mpsc::channel(ACTOR_CHANNEL_CAPACITY);
+        let shared = Arc::new(SharedSinkState::default());
+        let actor_shared = shared.clone();
         let actor = tokio::spawn(async move {
-            let Some(WebSocketCommand::Write {
-                mut messages,
-                reply,
-            }) = command_rx.recv().await
-            else {
+            let Some(WebSocketCommand::Write(messages)) = command_rx.recv().await else {
                 panic!("expected write batch");
             };
             assert_eq!(messages.len(), 3);
             let capacity = messages.capacity();
-            messages.clear();
-            reply.send(Ok(messages)).expect("sink receives reply");
+            actor_shared.push_batch(messages);
             capacity
         });
 
-        let mut sink = ActorSink::new(command_tx);
+        let mut sink = ActorSink::new(command_tx, shared.clone());
         sink.feed(WispMessage::Binary(Bytes::from_static(b"one")))
             .await
             .expect("feed one");
@@ -480,8 +498,8 @@ mod tests {
         sink.flush().await.expect("flush batch");
 
         let capacity = actor.await.expect("actor task");
-        assert_eq!(sink.pending.capacity(), capacity);
         assert!(sink.pending.is_empty());
+        assert_eq!(shared.pop_batch().capacity(), capacity);
     }
 
     #[tokio::test]

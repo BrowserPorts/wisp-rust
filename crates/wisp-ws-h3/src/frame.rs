@@ -17,7 +17,7 @@
 //!  - payloads over the configured decoder limit are rejected before they
 //!    enter the receive accumulator.
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
 pub const OP_CONT: u8 = 0x0;
@@ -120,29 +120,35 @@ impl Decoder {
             return Err(error);
         }
         loop {
-            let Some((parsed, consumed)) = parse_one(&self.rx, self.max_payload)? else {
+            let Some(header) = parse_header(&self.rx, self.max_payload)? else {
                 return Ok(None);
             };
-            let _ = self.rx.split_to(consumed);
+            let total = header.payload_off + header.payload_len;
+            if self.rx.len() < total {
+                return Ok(None);
+            }
+            let mut payload = self.rx.split_to(total);
+            payload.advance(header.payload_off);
+            unmask_in_place(&mut payload, header.mask_key);
 
-            match parsed.opcode {
+            match header.opcode {
                 OP_CLOSE => {
-                    if !parsed.fin {
+                    if !header.fin {
                         return Err(FrameError::FragmentedControlFrame);
                     }
-                    validate_close_payload(&parsed.payload)?;
+                    validate_close_payload(&payload)?;
                     return Ok(Some(InboundFrame::Close {
-                        payload: parsed.payload.freeze(),
+                        payload: payload.freeze(),
                     }));
                 }
                 OP_PING => {
-                    if !parsed.fin {
+                    if !header.fin {
                         return Err(FrameError::FragmentedControlFrame);
                     }
-                    return Ok(Some(InboundFrame::Ping(parsed.payload.freeze())));
+                    return Ok(Some(InboundFrame::Ping(payload.freeze())));
                 }
                 OP_PONG => {
-                    if !parsed.fin {
+                    if !header.fin {
                         return Err(FrameError::FragmentedControlFrame);
                     }
                     return Ok(Some(InboundFrame::Pong));
@@ -151,13 +157,13 @@ impl Decoder {
                     if self.msg_opcode.is_none() {
                         return Err(FrameError::UnexpectedContinuation);
                     }
-                    if self.msg_buf.len() + parsed.payload.len() > self.max_payload {
+                    if self.msg_buf.len() + payload.len() > self.max_payload {
                         return Err(FrameError::PayloadTooLarge(
-                            (self.msg_buf.len() + parsed.payload.len()) as u64,
+                            (self.msg_buf.len() + payload.len()) as u64,
                         ));
                     }
-                    self.msg_buf.unsplit(parsed.payload);
-                    if parsed.fin {
+                    self.msg_buf.unsplit(payload);
+                    if header.fin {
                         let opcode = self.msg_opcode.take().expect("opcode set above");
                         let body = self.msg_buf.split().freeze();
                         return Ok(Some(finalize_data(opcode, body)?));
@@ -167,14 +173,14 @@ impl Decoder {
                     if self.msg_opcode.is_some() {
                         return Err(FrameError::InterleavedDataFrame);
                     }
-                    if parsed.fin {
-                        return Ok(Some(finalize_data(parsed.opcode, parsed.payload.freeze())?));
+                    if header.fin {
+                        return Ok(Some(finalize_data(header.opcode, payload.freeze())?));
                     }
-                    if parsed.payload.len() > self.max_payload {
-                        return Err(FrameError::PayloadTooLarge(parsed.payload.len() as u64));
+                    if payload.len() > self.max_payload {
+                        return Err(FrameError::PayloadTooLarge(payload.len() as u64));
                     }
-                    self.msg_opcode = Some(parsed.opcode);
-                    self.msg_buf = parsed.payload;
+                    self.msg_opcode = Some(header.opcode);
+                    self.msg_buf = payload;
                 }
                 other => return Err(FrameError::UnknownOpcode(other)),
             }
@@ -213,13 +219,26 @@ fn validate_close_payload(payload: &[u8]) -> Result<(), FrameError> {
     Ok(())
 }
 
-struct ParsedFrame {
+struct ParsedHeader {
     fin: bool,
     opcode: u8,
-    payload: BytesMut,
+    mask_key: [u8; 4],
+    payload_off: usize,
+    payload_len: usize,
 }
 
-fn parse_one(buf: &[u8], max_payload: usize) -> Result<Option<(ParsedFrame, usize)>, FrameError> {
+fn unmask_in_place(buf: &mut [u8], mask_key: [u8; 4]) {
+    let mask_word = u32::from_ne_bytes(mask_key);
+    let (chunks, remainder) = buf.as_chunks_mut::<4>();
+    for chunk in chunks {
+        *chunk = (u32::from_ne_bytes(*chunk) ^ mask_word).to_ne_bytes();
+    }
+    for (i, b) in remainder.iter_mut().enumerate() {
+        *b ^= mask_key[i];
+    }
+}
+
+fn parse_header(buf: &[u8], max_payload: usize) -> Result<Option<ParsedHeader>, FrameError> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -281,31 +300,21 @@ fn parse_one(buf: &[u8], max_payload: usize) -> Result<Option<(ParsedFrame, usiz
         buf[mask_off + 3],
     ];
     let payload_off = mask_off + 4;
-    let payload_len = payload_len as usize;
-    if buf.len() < payload_off + payload_len {
-        return Ok(None);
-    }
-    let mut payload = BytesMut::with_capacity(payload_len);
-    let raw = &buf[payload_off..payload_off + payload_len];
-    for (i, b) in raw.iter().enumerate() {
-        payload.put_u8(*b ^ mask_key[i & 3]);
-    }
-    Ok(Some((
-        ParsedFrame {
-            fin,
-            opcode,
-            payload,
-        },
-        payload_off + payload_len,
-    )))
+    Ok(Some(ParsedHeader {
+        fin,
+        opcode,
+        mask_key,
+        payload_off,
+        payload_len: payload_len as usize,
+    }))
 }
 
-/// Encode a final-frame data message for server→client. Server-sent frames
-/// MUST NOT be masked (RFC 6455 §5.1).
-pub fn encode_data(opcode: u8, payload: &[u8]) -> Bytes {
-    let mut out = BytesMut::with_capacity(payload.len() + 10);
-    out.put_u8(0x80 | (opcode & 0x0F));
+/// Encode a final-frame data message into an existing buffer for server→client.
+/// Server-sent frames MUST NOT be masked (RFC 6455 §5.1).
+pub fn encode_data_into(out: &mut BytesMut, opcode: u8, payload: &[u8]) {
     let n = payload.len();
+    out.reserve(n + 10);
+    out.put_u8(0x80 | (opcode & 0x0F));
     if n <= 125 {
         out.put_u8(n as u8);
     } else if n <= u16::MAX as usize {
@@ -316,6 +325,13 @@ pub fn encode_data(opcode: u8, payload: &[u8]) -> Bytes {
         out.put_u64(n as u64);
     }
     out.put_slice(payload);
+}
+
+/// Encode a final-frame data message for server→client. Server-sent frames
+/// MUST NOT be masked (RFC 6455 §5.1).
+pub fn encode_data(opcode: u8, payload: &[u8]) -> Bytes {
+    let mut out = BytesMut::with_capacity(payload.len() + 10);
+    encode_data_into(&mut out, opcode, payload);
     out.freeze()
 }
 

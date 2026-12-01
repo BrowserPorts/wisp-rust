@@ -15,6 +15,7 @@ mod connection;
 mod context;
 mod dial;
 mod egress;
+pub mod frontend;
 mod handshake;
 mod mux;
 mod proxy_control;

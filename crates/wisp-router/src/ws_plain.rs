@@ -10,20 +10,15 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio_websockets::{Config, Limits, ServerBuilder};
 use tracing::{debug, info, warn};
 use wisp_config::{
-    is_client_ip_allowed, is_trusted_proxy_ip, resolve_client_ip_checked, IngressMode, Secret,
-    WispServerOptions, WispWtServerOptions,
+    is_trusted_proxy_ip, resolve_client_ip_checked, IngressMode, Secret, WispServerOptions,
+    WispWtServerOptions,
 };
-use wisp_dos::is_connection_start_allowed;
-use wisp_iphash::hash_client_ip_keyed;
-use wisp_origin::{is_origin_allowed, origin_from_headers, origin_headers_valid};
-use wisp_reports::{emit_report, ConnectionContext, ReportErrorType, ReportInput, Transport};
-use wisp_wisp_server::ServerContext;
-use wisp_ws_h2::{listener::ConnectionView, websocket::serve_websocket, H2ServeContext};
+use wisp_reports::Transport;
+use wisp_ws_h2::{websocket::serve_websocket, H2ServeContext};
 
 use crate::accept::{is_resource_exhaustion, AcceptBudget, AcceptGuard, Refusals, ACCEPT_BACKOFF};
 use crate::ws_http1::{accept_upgrade, read_upgrade, reject_upgrade};
 
-const WS_SOCKET_BUF: usize = 1024 * 1024;
 const WS_FLUSH_THRESHOLD: usize = 1024 * 1024;
 
 /// Header the trusted front sends with the shared `trusted_edge_secret`.
@@ -196,9 +191,14 @@ fn bind_with_backlog(addr: SocketAddr) -> std::io::Result<TcpListener> {
 
 fn tune_accepted(tcp: &tokio::net::TcpStream) {
     let _ = tcp.set_nodelay(true);
-    let sock = socket2::SockRef::from(tcp);
-    let _ = sock.set_recv_buffer_size(WS_SOCKET_BUF);
-    let _ = sock.set_send_buffer_size(WS_SOCKET_BUF);
+}
+
+fn rejection_status_line(code: http::StatusCode) -> &'static str {
+    match code {
+        http::StatusCode::TOO_MANY_REQUESTS => "429 Too Many Requests",
+        http::StatusCode::NOT_FOUND => "404 Not Found",
+        _ => "403 Forbidden",
+    }
 }
 
 async fn handle_connection(
@@ -234,36 +234,20 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // Everything that does not depend on a token runs before one is resolved,
-    // so a banned, foreign-origin or flooding client never reaches the token
-    // resolver (which may call out to the host's handler).
     let base = ctx.base_options();
-    if !origin_headers_valid(&pending.info.headers) {
-        let reported_ip = report_client_ip(&pending, &client_ip, trust_forwarded_headers, &base);
-        report_rejection(
-            ReportErrorType::OriginBlocked,
-            reported_ip.as_deref(),
-            None,
-            403,
-            None,
-        );
-        reject_upgrade(pending, "403 Forbidden").await?;
-        return Ok(());
-    }
-    let origin = origin_from_headers(&pending.info.headers).map(|s| s.to_owned());
-    if !is_origin_allowed(origin.as_deref(), &base) {
-        debug!(?origin, "ws-plain: rejecting websocket: origin policy");
-        let reported_ip = report_client_ip(&pending, &client_ip, trust_forwarded_headers, &base);
-        report_rejection(
-            ReportErrorType::OriginBlocked,
-            reported_ip.as_deref(),
-            origin.as_deref(),
-            403,
-            None,
-        );
-        reject_upgrade(pending, "403 Forbidden").await?;
-        return Ok(());
-    }
+    let reported_ip = report_client_ip(&pending, &client_ip, trust_forwarded_headers, &base);
+    let origin = match ctx.check_origin(
+        &pending.info.headers,
+        reported_ip.as_deref(),
+        &base,
+        Transport::Ws,
+    ) {
+        Ok(origin) => origin,
+        Err(_) => {
+            reject_upgrade(pending, "403 Forbidden").await?;
+            return Ok(());
+        }
+    };
 
     let client_ip = if trust_forwarded_headers {
         let (xff, duplicate_forwarded) = {
@@ -293,110 +277,36 @@ async fn handle_connection(
     } else {
         client_ip
     };
-    if !is_client_ip_allowed(&client_ip, &base) {
-        debug!(client_ip = %client_ip, "ws-plain: rejecting: client IP policy");
-        report_rejection(
-            ReportErrorType::ClientBlocked,
-            Some(&client_ip),
-            origin.as_deref(),
-            403,
-            None,
-        );
-        reject_upgrade(pending, "403 Forbidden").await?;
-        return Ok(());
-    }
-    let client_hash = hash_client_ip_keyed(Some(&client_ip));
-    if ctx.ip_bans.is_banned(client_hash.as_deref()) {
-        debug!(client_ip = %client_ip, "ws-plain: rejecting: banned IP hash");
-        emit_report(
-            ReportErrorType::IpHashBanned,
-            ReportInput {
-                context: Some(ConnectionContext {
-                    client_ip: Some(client_ip.clone()),
-                    client_ip_hash: client_hash,
-                    transport: Some(Transport::Ws),
-                    origin: origin.clone(),
-                }),
-                transport_close_code: Some(403),
-                ..Default::default()
-            },
-        );
-        reject_upgrade(pending, "403 Forbidden").await?;
-        return Ok(());
-    }
-    if !ctx.token_attempt_allowed(&client_ip, &path, &base) {
-        debug!(client_ip = %client_ip, "ws-plain: rejecting: token attempt rate");
-        report_rejection(
-            ReportErrorType::ConnectionRateLimited,
-            Some(&client_ip),
-            origin.as_deref(),
-            429,
-            Some("token_attempt"),
-        );
-        reject_upgrade(pending, "429 Too Many Requests").await?;
-        return Ok(());
-    }
-    let Some(view) = ctx.view_for_path(&path, Some(base.clone())).await else {
-        debug!("ws-plain: authentication rejected");
-        reject_upgrade(pending, "404 Not Found").await?;
-        return Ok(());
-    };
-    // A token's limit profile is a full option set and may carry its own
-    // origin or client lists.
-    if !Arc::ptr_eq(&view.options, &base)
-        && (!is_origin_allowed(origin.as_deref(), &view.options)
-            || !is_client_ip_allowed(&client_ip, &view.options))
+
+    let admitted = match ctx
+        .admit_upgrade(&client_ip, &path, origin.as_deref(), &base, Transport::Ws)
+        .await
     {
-        debug!(client_ip = %client_ip, "ws-plain: rejecting: token profile origin or client policy");
-        reject_upgrade(pending, "403 Forbidden").await?;
-        return Ok(());
-    }
-    let store = ctx.dos.clone();
-    if !is_connection_start_allowed(&client_ip, &view.options, &store) {
-        debug!(client_ip = %client_ip, "ws-plain: rejecting: connection-start rate");
-        report_rejection(
-            ReportErrorType::ConnectionRateLimited,
-            Some(&client_ip),
-            origin.as_deref(),
-            429,
-            Some("connection_start"),
-        );
-        reject_upgrade(pending, "429 Too Many Requests").await?;
-        return Ok(());
-    }
-    let _conn_guard = match ctx.connection_limiter.try_acquire(
-        &client_ip,
-        view.options.max_connections,
-        view.options.max_connections_per_ip,
-    ) {
-        Some(g) => g,
-        None => {
-            debug!(client_ip = %client_ip, "ws-plain: rejecting: connection concurrency cap");
-            report_rejection(
-                ReportErrorType::ConnectionLimit,
-                Some(&client_ip),
-                origin.as_deref(),
-                429,
-                Some("max_connections"),
-            );
-            reject_upgrade(pending, "429 Too Many Requests").await?;
+        Ok(admitted) => admitted,
+        Err(code) => {
+            debug!(client_ip = %client_ip, status = %code, "ws-plain: rejecting upgrade");
+            reject_upgrade(pending, rejection_status_line(code)).await?;
             return Ok(());
         }
     };
 
     let client_advertises_v2 = pending.info.advertises_v2;
     let io = accept_upgrade(pending).await?;
-    // Upgraded: the connection limiter now counts this client, so its
-    // pre-authentication slot goes back to the listener.
+    let _conn_guard = admitted.conn_guard;
     drop(preauth_guard);
-    let ws_max_payload = (view.server_options.max_binary_frame_bytes as usize)
-        .max(view.server_options.max_text_frame_bytes as usize)
+    let ws_max_payload = (admitted.view.server_options.max_binary_frame_bytes as usize)
+        .max(admitted.view.server_options.max_text_frame_bytes as usize)
         .saturating_add(1024);
     let ws = ServerBuilder::new()
         .config(Config::default().flush_threshold(WS_FLUSH_THRESHOLD))
         .limits(Limits::default().max_payload_len(Some(ws_max_payload)))
         .serve(io);
-    let server_ctx = build_server_ctx(client_ip, client_hash, &ctx, &view, client_advertises_v2);
+    let server_ctx = ctx.build_server_context(
+        client_ip,
+        admitted.client_hash,
+        &admitted.view,
+        client_advertises_v2,
+    );
     if let Err(error) = serve_websocket(ws, server_ctx).await {
         debug!(%error, "wisp-ws-plain connection ended with error");
     }
@@ -424,33 +334,6 @@ fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
     diff == 0
 }
 
-/// Report a rejected upgrade the way the ws-h2 service does, so the panel sees
-/// plain-listener abuse too. Emission is rate limited per client hash and
-/// report type inside `emit_report`.
-fn report_rejection(
-    error_type: ReportErrorType,
-    client_ip: Option<&str>,
-    origin: Option<&str>,
-    close_code: i32,
-    limit_type: Option<&str>,
-) {
-    emit_report(
-        error_type,
-        ReportInput {
-            context: Some(ConnectionContext {
-                client_ip: client_ip.map(str::to_owned),
-                transport: Some(Transport::Ws),
-                origin: origin.map(str::to_owned),
-                ..Default::default()
-            }),
-            origin: origin.map(str::to_owned),
-            transport_close_code: Some(close_code),
-            limit_type: limit_type.map(str::to_owned),
-            ..Default::default()
-        },
-    );
-}
-
 /// Client address to attach to a report raised before the forwarded-for chain
 /// has been resolved (the origin checks run first). Behind a trusted edge the
 /// socket peer is the edge itself, so hashing it would let the panel ban the
@@ -473,40 +356,13 @@ fn report_client_ip(
     resolve_client_ip_checked(peer_ip, Some(xff), options)
 }
 
-fn build_server_ctx(
-    client_ip: String,
-    client_hash: Option<String>,
-    ctx: &H2ServeContext,
-    view: &ConnectionView,
-    client_advertises_v2: bool,
-) -> ServerContext {
-    let proxy_controller = ctx.proxy_template.as_ref().map(|t| {
-        t.spawn(
-            view.server_options.proxy_control_limits(),
-            view.auth_policy.allowed_proxy_providers.clone(),
-        )
-    });
-    ServerContext::new(
-        client_ip,
-        client_hash,
-        view.options.clone(),
-        view.server_options.clone(),
-        proxy_controller,
-        client_advertises_v2,
-        ctx.dos.clone(),
-    )
-    .with_cancel(ctx.shutdown.child_token())
-    .with_tunnels(ctx.tunnels.clone())
-    .with_principal(view.principal.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use wisp_config::{WispAuthRegistry, WispServerOptions};
     use wisp_dos::{ConnectionLimiter, DosGuard};
-    use wisp_iphash::IpHashBans;
+    use wisp_iphash::{hash_client_ip_keyed, IpHashBans};
     use wisp_reports::{set_report_hook, Report, ReportErrorType};
 
     const UPGRADE: &[u8] = b"GET /wisp HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";

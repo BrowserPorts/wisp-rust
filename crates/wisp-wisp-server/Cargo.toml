@@ -15,7 +15,10 @@ wisp-inspect = { path = "../wisp-inspect" }
 wisp-reports = { path = "../wisp-reports" }
 wisp-dos = { path = "../wisp-dos" }
 wisp-proxy = { path = "../wisp-proxy" }
+wisp-origin = { path = "../wisp-origin" }
+wisp-iphash = { path = "../wisp-iphash" }
 bytes = { workspace = true }
+http = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
