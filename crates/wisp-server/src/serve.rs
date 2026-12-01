@@ -12,13 +12,11 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use h3::ext::Protocol;
 use h3::quic::{
     BidiStream as H3BidiStream, RecvStream as _, SendStream as _, SendStreamUnframed as _,
@@ -27,9 +25,7 @@ use h3::server::RequestStream;
 use h3_webtransport::server::{AcceptedBi, WebTransportSession};
 use http::{HeaderMap, Method, StatusCode};
 use msquic::{Addr, BufferRef, Connection, Listener, ListenerEvent};
-use parking_lot::Mutex;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -39,12 +35,7 @@ use wisp_config::{
     endpoint_matches, endpoint_path_token, normalize_endpoint, token_principal, WispAuthRegistry,
     WispServerOptions, WispWtServerOptions, WISP_BASE_LIMIT_PROFILE,
 };
-use wisp_dos::{
-    datagram_limit_decision, is_dns_resolution_allowed, is_tcp_stream_open_allowed,
-    ConnectionDosGuard, ConnectionGuard, ConnectionLimiter, DatagramDecision, DosGuard,
-    TcpByteLimiter,
-};
-use wisp_inspect::{InspectionDecision, Inspector};
+use wisp_dos::{ConnectionGuard, ConnectionLimiter, DatagramDecision, DosGuard};
 use wisp_iphash::IpHashBans;
 use wisp_proxy::{HostPolicy, TcpConnector};
 use wisp_quic_msquic::adapter::MsQuicConnection;
@@ -52,22 +43,28 @@ use wisp_quic_msquic::engine::{EngineConfig, EngineError, MsQuicEngine};
 use wisp_reports::{emit_report, ConnectionContext, ReportErrorType, ReportInput, Transport};
 use wisp_tun::{Binding, TunnelService};
 use wisp_wire::{
-    datagram_class, datagram_kind, encode_control_frame, try_parse_bidi_stream_header,
-    BidiStreamKind, Extension, IpTunnel, ProxyControl, TunnelClose, TunnelFrame, UdpClose,
-    UdpOpenFrame, WebTransportProxy, WtProxyClose,
+    datagram_class, datagram_kind, encode_control_frame, Extension, IpTunnel, ProxyControl,
+    TunnelClose, TunnelFrame, UdpClose, UdpOpenFrame, WebTransportProxy, WtProxyClose,
 };
+use wisp_wisp_server::frontend::header_advertises_wisp_v2;
 use wisp_wisp_server::{
     handle_proxy_control_text, ProxyController, ProxyControllerTemplate, ServerOptions,
 };
 use wisp_ws_h3::{serve_h3_websocket, H3WsContext};
 
 use crate::control::{ControlOutcome, ControlSink, SessionDispatch};
-use crate::handshake::{ControlIo, ControlIoError, HandshakeError};
+use crate::control_io::{WtControlIo, WtControlReader};
+use crate::handshake::{ControlIoError, HandshakeError};
+use crate::limits::{idle_expired, idle_limit, Activity, SessionLimits};
 use crate::policy::PreUpgradePolicy;
 use crate::session::SessionContext;
+use crate::stream_bridge::{
+    bridge_one_stream, public_proxy_error, pump_upstream_session, send_wt_uni_reply,
+    CLOSE_HOST_BLOCKED, CLOSE_NETWORK_ERROR,
+};
 use crate::tunnel_flow::{TunnelFlows, TunnelOutput, TunnelSession, UniDecoder, TUNNEL_UNI_QUEUE};
 use crate::udp_flow::{UdpFlowHandle, UdpFlowRegistry};
-use crate::wt_proxy::{WtProxyError, WtProxyRegistry, WtProxySession};
+use crate::wt_proxy::WtProxyRegistry;
 
 const ALPN_H3: &str = "h3";
 /// Largest HTTP/3 field section (request header block) the server decodes.
@@ -76,12 +73,6 @@ const ALPN_H3: &str = "h3";
 /// so a request cannot carry the tens of thousands of fields that make
 /// `http::HeaderMap` panic. A wisp CONNECT needs well under 1 KiB.
 const MAX_FIELD_SECTION_BYTES: u64 = 16 * 1024;
-/// Hard cap on a single wisp-wt control-bidi frame body. The 4-byte length
-/// prefix is attacker-controlled (up to ~4 GiB); without this bound a client
-/// could declare a huge frame and force `rx_buf` to grow unbounded (or drip
-/// bytes forever), an unauthenticated memory-exhaustion / slowloris vector.
-/// Control messages are small; the data path uses separate streams/datagrams.
-const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 const DATAGRAM_EGRESS_QUEUE_CAPACITY: usize =
     wisp_wire::WISP_WT_PROXY_UPSTREAM_DATAGRAM_HIGH_WATER_MARK as usize;
 const UDP_FLOW_QUEUE_CAPACITY: usize = 64;
@@ -100,62 +91,17 @@ const UNI_ACCEPT_RETRY: Duration = Duration::from_millis(250);
 /// can cost a token lookup, so a client must not keep one connection open
 /// just to make them.
 const MAX_REFUSED_REQUESTS: u32 = 8;
-/// Wisp close reasons, also used as UDP_CLOSE reasons and stream reset codes.
-const CLOSE_NETWORK_ERROR: u8 = 0x03;
-const CLOSE_HOST_BLOCKED: u8 = 0x48;
 const CLOSE_THROTTLED: u8 = 0x49;
-/// Most client chunks one TCP bridge writes upstream together, and the most
-/// bytes. See [`write_all_chunks`].
-const WT_COALESCE_MAX_CHUNKS: usize = 64;
-const WT_COALESCE_MAX_BYTES: usize = 256 * 1024;
-
-/// Writes every chunk in order with as few vectored writes as the socket
-/// allows, leaving `chunks` advanced past what was written on error.
-async fn write_all_chunks<W: tokio::io::AsyncWrite + Unpin>(
-    writer: &mut W,
-    chunks: &mut [Bytes],
-) -> std::io::Result<()> {
-    let mut first = 0;
-    while first < chunks.len() {
-        let pending = &chunks[first..];
-        let written = if pending.len() == 1 {
-            writer.write(&pending[0]).await?
-        } else {
-            let count = pending.len().min(WT_COALESCE_MAX_CHUNKS);
-            let slices: [std::io::IoSlice<'_>; WT_COALESCE_MAX_CHUNKS] =
-                std::array::from_fn(|index| match pending.get(index) {
-                    Some(chunk) if index < count => std::io::IoSlice::new(chunk),
-                    _ => std::io::IoSlice::new(&[]),
-                });
-            writer.write_vectored(&slices[..count]).await?
-        };
-        if written == 0 {
-            return Err(std::io::ErrorKind::WriteZero.into());
-        }
-        let mut left = written;
-        while left > 0 {
-            let chunk = &mut chunks[first];
-            if left < chunk.len() {
-                chunk.advance(left);
-                left = 0;
-            } else {
-                left -= chunk.len();
-                first += 1;
-            }
-        }
-    }
-    Ok(())
-}
 
 type RequestBidi = <MsQuicConnection as h3::quic::OpenStreams<Bytes>>::BidiStream;
 
-struct DatagramEgress {
+pub(crate) struct DatagramEgress {
     queued_at: Instant,
     frame: Bytes,
 }
 
 impl DatagramEgress {
-    fn new(frame: Bytes) -> Self {
+    pub(crate) fn new(frame: Bytes) -> Self {
         Self {
             queued_at: Instant::now(),
             frame,
@@ -286,8 +232,7 @@ impl RawAdmission {
     /// a pre-check: the slot itself is taken at Connected.
     fn has_room(&self, client_ip: &str) -> bool {
         self.established
-            .try_acquire(client_ip, self.total_cap, self.per_ip_cap)
-            .is_some()
+            .has_room(client_ip, self.total_cap, self.per_ip_cap)
     }
 
     fn start_handshake(&self, client_ip: &str) -> Option<ConnectionGuard> {
@@ -307,24 +252,28 @@ fn client_ip_of(peer: Option<SocketAddr>) -> String {
 }
 
 /// Ban check for a connection that has not started its handshake. Reports a
-/// hit the way the session policies do.
-fn refuse_banned(ip_bans: &IpHashBans, client_ip: &str) -> bool {
+/// hit asynchronously on `runtime` so msquic's worker thread never runs a
+/// report hook inline.
+fn refuse_banned(ip_bans: &IpHashBans, client_ip: &str, runtime: &tokio::runtime::Handle) -> bool {
     let client_hash = wisp_iphash::hash_client_ip_keyed(Some(client_ip));
     if !ip_bans.is_banned(client_hash.as_deref()) {
         return false;
     }
-    emit_report(
-        ReportErrorType::IpHashBanned,
-        ReportInput {
-            context: Some(ConnectionContext {
-                client_ip: Some(client_ip.to_owned()),
-                client_ip_hash: client_hash,
-                transport: Some(Transport::Wt),
-                origin: None,
-            }),
-            ..Default::default()
-        },
-    );
+    let ip = client_ip.to_owned();
+    runtime.spawn(async move {
+        emit_report(
+            ReportErrorType::IpHashBanned,
+            ReportInput {
+                context: Some(ConnectionContext {
+                    client_ip: Some(ip),
+                    client_ip_hash: client_hash,
+                    transport: Some(Transport::Wt),
+                    origin: None,
+                }),
+                ..Default::default()
+            },
+        );
+    });
     true
 }
 
@@ -407,7 +356,7 @@ pub async fn serve(
             // closes the connection itself with CONNECTION_REFUSED. msquic
             // only gets here for a validated address: Retry is on for every
             // new address (see `EngineConfig::retry_memory_limit`).
-            if refuse_banned(&listener_bans, &client_ip) {
+            if refuse_banned(&listener_bans, &client_ip, &runtime) {
                 debug!(client_ip = %client_ip, "wisp: QUIC connection refused: banned IP hash");
                 return Err(connection_refused());
             }
@@ -831,18 +780,7 @@ async fn admit_ws(
         debug!(reason = rej.reason, "wisp: WS pre-upgrade rejected");
         return Err((rej.status, rej.headers));
     }
-    let client_advertises_v2 = request
-        .headers()
-        .get_all("sec-websocket-protocol")
-        .iter()
-        .any(|v| {
-            v.to_str()
-                .map(|s| {
-                    s.split(',')
-                        .any(|p| p.trim().eq_ignore_ascii_case("wisp-v2"))
-                })
-                .unwrap_or(false)
-        });
+    let client_advertises_v2 = header_advertises_wisp_v2(request.headers());
     let Some(conn_guard) = ctx.connection_limiter.try_acquire(
         client_ip,
         view.options.max_connections,
@@ -1448,218 +1386,6 @@ impl TunnelOutput for SessionTunnelOutput {
     }
 }
 
-/// Per-session DoS accounting threaded into the stream/datagram pump tasks so
-/// the WT/QUIC path enforces the same per-IP / per-connection rate limits the
-/// WS path does. Cloneable (all fields are `Arc`/`String`).
-#[derive(Clone)]
-struct SessionLimits {
-    client_ip: String,
-    client_hash: Option<String>,
-    options: Arc<WispServerOptions>,
-    /// Destination policy, checked before any stream is bridged, exactly as
-    /// the WebSocket path checks it before dialing.
-    policy: Arc<HostPolicy>,
-    dos: Arc<DosGuard>,
-    conn_dos: Arc<ConnectionDosGuard>,
-    tcp_bytes: Arc<TcpByteLimiter>,
-    stream_caps: Arc<WtStreamCaps>,
-}
-
-#[derive(Default)]
-struct WtStreamCapState {
-    total: u64,
-    per_host: HashMap<String, u64>,
-}
-
-struct WtStreamCaps {
-    total_limit: u64,
-    per_host_limit: Option<u64>,
-    state: Mutex<WtStreamCapState>,
-}
-
-impl WtStreamCaps {
-    fn new(options: &WispServerOptions) -> Self {
-        Self {
-            total_limit: options.stream_limit_total,
-            per_host_limit: (options.stream_limit_per_host >= 0)
-                .then_some(options.stream_limit_per_host as u64),
-            state: Mutex::new(WtStreamCapState::default()),
-        }
-    }
-
-    fn try_acquire(self: &Arc<Self>, key: String) -> Option<WtStreamGuard> {
-        let mut state = self.state.lock();
-        if self.total_limit != 0 && state.total >= self.total_limit {
-            return None;
-        }
-        if let Some(limit) = self.per_host_limit {
-            if state.per_host.get(&key).copied().unwrap_or(0) >= limit {
-                return None;
-            }
-        }
-        state.total = state.total.saturating_add(1);
-        *state.per_host.entry(key.clone()).or_default() += 1;
-        Some(WtStreamGuard {
-            caps: self.clone(),
-            key,
-        })
-    }
-
-    fn release(&self, key: &str) {
-        let mut state = self.state.lock();
-        state.total = state.total.saturating_sub(1);
-        if let Some(count) = state.per_host.get_mut(key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                state.per_host.remove(key);
-            }
-        }
-    }
-}
-
-struct WtStreamGuard {
-    caps: Arc<WtStreamCaps>,
-    key: String,
-}
-
-impl Drop for WtStreamGuard {
-    fn drop(&mut self) {
-        self.caps.release(&self.key);
-    }
-}
-
-impl SessionLimits {
-    fn from_ctx(ctx: &SessionContext) -> Self {
-        let tcp_bytes = Arc::new(TcpByteLimiter::new(
-            &ctx.client_ip,
-            &ctx.conn_dos,
-            &ctx.options,
-            &ctx.dos,
-        ));
-        Self {
-            client_ip: ctx.client_ip.clone(),
-            client_hash: ctx.client_hash.clone(),
-            options: ctx.options.clone(),
-            policy: Arc::new(HostPolicy::from_options(&ctx.options)),
-            dos: ctx.dos.clone(),
-            conn_dos: ctx.conn_dos.clone(),
-            tcp_bytes,
-            stream_caps: Arc::new(WtStreamCaps::new(&ctx.options)),
-        }
-    }
-
-    /// Destination policy for a TCP stream, reported like the WebSocket path
-    /// reports a blocked host.
-    fn tcp_destination_allowed(&self, hostname: &str, port: u16) -> bool {
-        let Err(error) = self.policy.check(hostname, port) else {
-            return true;
-        };
-        debug!(host = ?hostname, port, error = ?error.to_string(), "wisp: WT TCP host policy reject");
-        emit_report(
-            ReportErrorType::HostPolicyBlocked,
-            ReportInput {
-                context: Some(ConnectionContext {
-                    client_ip: Some(self.client_ip.clone()),
-                    client_ip_hash: self.client_hash.clone(),
-                    transport: Some(Transport::Wt),
-                    ..Default::default()
-                }),
-                hostname: Some(hostname.to_owned()),
-                port: Some(port),
-                stream_type: Some(wisp_reports::StreamType::Tcp),
-                wisp_close_code: Some(i32::from(CLOSE_HOST_BLOCKED)),
-                ..Default::default()
-            },
-        );
-        false
-    }
-
-    fn tcp_open_allowed(&self, hostname: &str) -> bool {
-        if !self.dns_allowed(hostname) {
-            return false;
-        }
-        is_tcp_stream_open_allowed(&self.client_ip, &self.conn_dos, &self.options, &self.dos)
-    }
-
-    fn dns_allowed(&self, hostname: &str) -> bool {
-        hostname.parse::<std::net::IpAddr>().is_ok()
-            || is_dns_resolution_allowed(&self.client_ip, hostname, &self.options, &self.dos)
-    }
-
-    fn tcp_bytes_allowed(&self, bytes: u64) -> bool {
-        self.tcp_bytes.is_allowed(bytes)
-    }
-
-    fn stream_open_allowed(&self) -> bool {
-        is_tcp_stream_open_allowed(&self.client_ip, &self.conn_dos, &self.options, &self.dos)
-    }
-
-    fn try_admit_stream(&self, key: String) -> Option<WtStreamGuard> {
-        self.stream_caps.try_acquire(key)
-    }
-
-    fn datagram_decision(&self, bytes: u64) -> DatagramDecision {
-        datagram_limit_decision(
-            &self.client_ip,
-            &self.conn_dos,
-            &self.options,
-            bytes,
-            &self.dos,
-        )
-    }
-}
-
-/// When a bridged stream or flow last moved data, in either direction. Both
-/// pumps of a bridge share one, so a download that is still receiving keeps
-/// the stream alive even though the client sends nothing.
-struct Activity {
-    started: Instant,
-    last_ms: AtomicU64,
-}
-
-impl Activity {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            started: Instant::now(),
-            last_ms: AtomicU64::new(0),
-        })
-    }
-
-    fn touch(&self) {
-        let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last_ms.store(now, Ordering::Relaxed);
-    }
-
-    fn quiet_for(&self) -> Duration {
-        self.started
-            .elapsed()
-            .saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::Relaxed)))
-    }
-}
-
-/// Resolves once `activity` has been quiet for `idle`. `None` (an idle
-/// timeout of 0) never resolves.
-async fn idle_expired(activity: &Activity, idle: Option<Duration>) {
-    let Some(idle) = idle else {
-        return std::future::pending().await;
-    };
-    loop {
-        let quiet = activity.quiet_for();
-        if quiet >= idle {
-            return;
-        }
-        tokio::time::sleep(idle - quiet).await;
-    }
-}
-
-/// An idle timeout from the config: `default_ms` when unset, none for 0.
-fn idle_limit(configured_ms: Option<u64>, default_ms: u64) -> Option<Duration> {
-    match configured_ms.unwrap_or(default_ms) {
-        0 => None,
-        ms => Some(Duration::from_millis(ms)),
-    }
-}
-
 /// Hot loop: per-session, accept bidi streams and bridge to TCP/WT_PROXY_SUB.
 async fn accept_streams_loop(
     session: Arc<WebTransportSession<MsQuicConnection, Bytes>>,
@@ -1720,786 +1446,6 @@ async fn accept_streams_loop(
     }
 }
 
-/// Reset both halves of a stream the server refuses.
-fn refuse_stream(send: &mut WtBidiSend, recv: &mut WtBidiRecv, code: u8) {
-    send.reset(u64::from(code));
-    recv.stop_sending(u64::from(code));
-}
-
-/// Reads the bidi header (priority + kind + tail) off the first bytes, then
-/// bridges either a TCP destination or a negotiated upstream WT session.
-async fn bridge_one_stream(
-    bidi: h3_webtransport::stream::BidiStream<
-        <MsQuicConnection as h3::quic::OpenStreams<Bytes>>::BidiStream,
-        Bytes,
-    >,
-    connector: Arc<TcpConnector>,
-    wt_proxies: Option<Arc<WtProxyRegistry>>,
-    proxy_controller: Option<Arc<ProxyController>>,
-    limits: &SessionLimits,
-) -> Result<(), BridgeError> {
-    let (mut send, mut recv) = H3BidiStream::<Bytes>::split(bidi);
-
-    let header_timeout =
-        Duration::from_millis(limits.options.handshake_timeout_ms.unwrap_or(10_000).max(1));
-    let max_stream_header = usize::try_from(limits.options.max_host_bytes)
-        .unwrap_or(usize::MAX)
-        .saturating_add(16);
-    let mut rx_buf = BytesMut::with_capacity(1024);
-    let parsed = tokio::time::timeout(header_timeout, async {
-        loop {
-            match try_parse_bidi_stream_header(&rx_buf)
-                .map_err(|e| BridgeError::BadHeader(e.to_string()))?
-            {
-                Some((h, n)) => return Ok::<_, BridgeError>(Some((h, n))),
-                None => {
-                    if rx_buf.len() >= max_stream_header {
-                        return Err(BridgeError::BadHeader(
-                            "stream header exceeds configured host limit".to_owned(),
-                        ));
-                    }
-                    let chunk = std::future::poll_fn(|cx| recv.poll_data(cx))
-                        .await
-                        .map_err(|e| BridgeError::Io(format!("wt recv (header): {e:?}")))?;
-                    match chunk {
-                        Some(b) => rx_buf.extend_from_slice(b.chunk()),
-                        None => return Ok(None),
-                    }
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|_| BridgeError::Io("stream header read timed out".into()))??;
-    let (header, consumed) = match parsed {
-        Some(v) => v,
-        None => return Ok(()),
-    };
-    let _ = rx_buf.split_to(consumed);
-    let cap_key = match &header.kind {
-        BidiStreamKind::Tcp { hostname, port } => {
-            format!("{}:{port}", hostname.to_ascii_lowercase())
-        }
-        BidiStreamKind::WtProxySub { session_id } => format!("wt-proxy:{session_id}"),
-    };
-    let Some(_stream_guard) = limits.try_admit_stream(cap_key) else {
-        send.reset(0x04);
-        recv.stop_sending(0x04);
-        return Err(BridgeError::Io(
-            "WebTransport concurrent stream cap reached".to_owned(),
-        ));
-    };
-
-    match header.kind {
-        BidiStreamKind::Tcp { hostname, port } => {
-            if !limits.options.allow_tcp_streams {
-                refuse_stream(&mut send, &mut recv, CLOSE_HOST_BLOCKED);
-                return Err(BridgeError::Proxy("TCP streams are disabled".to_owned()));
-            }
-            if !limits.tcp_destination_allowed(&hostname, port) {
-                refuse_stream(&mut send, &mut recv, CLOSE_HOST_BLOCKED);
-                return Err(BridgeError::Proxy(
-                    "destination blocked by policy".to_owned(),
-                ));
-            }
-            if !limits.tcp_open_allowed(&hostname) {
-                debug!(
-                    host = ?hostname,
-                    port,
-                    "wisp: TCP bridge rejected (stream-open / dns rate limit)"
-                );
-                refuse_stream(&mut send, &mut recv, CLOSE_THROTTLED);
-                return Ok(());
-            }
-            debug!(
-                host = ?hostname,
-                port,
-                priority = header.priority,
-                "wisp: TCP bridge open"
-            );
-            if limits.options.protocol_inspection {
-                let inspection_max = usize::try_from(limits.options.protocol_inspection_max_bytes)
-                    .unwrap_or(usize::MAX);
-                let inspection_timeout = Duration::from_millis(
-                    limits
-                        .options
-                        .protocol_inspection_timeout_ms
-                        .unwrap_or(10_000)
-                        .max(1),
-                );
-                // Nothing is dialed until the client's first bytes are
-                // classified, so a server-first service never gets to speak
-                // before inspection, and the TLS SNI or HTTP Host must name
-                // the host the stream asked for.
-                let mut inspector = Inspector::new(Some(&hostname));
-                tokio::time::timeout(inspection_timeout, async {
-                    loop {
-                        let inspected_len = rx_buf.len().min(inspection_max);
-                        match inspector.feed(&rx_buf[..inspected_len], &limits.options) {
-                            InspectionDecision::Allow(_) => {
-                                return Ok::<(), BridgeError>(());
-                            }
-                            InspectionDecision::Block { reason } => {
-                                return Err(BridgeError::BadHeader(format!(
-                                    "protocol inspection rejected stream: {reason:?}"
-                                )));
-                            }
-                            InspectionDecision::NeedMore if rx_buf.len() >= inspection_max => {
-                                return Err(BridgeError::BadHeader(
-                                    "protocol inspection buffer exhausted".to_owned(),
-                                ));
-                            }
-                            InspectionDecision::NeedMore => {}
-                        }
-                        let chunk = std::future::poll_fn(|cx| recv.poll_data(cx))
-                            .await
-                            .map_err(|e| BridgeError::Io(format!("wt recv (inspection): {e:?}")))?;
-                        match chunk {
-                            Some(bytes) => rx_buf.extend_from_slice(bytes.chunk()),
-                            None => {
-                                return Err(BridgeError::BadHeader(
-                                    "stream ended during protocol inspection".to_owned(),
-                                ));
-                            }
-                        }
-                    }
-                })
-                .await
-                .map_err(|_| BridgeError::Io("protocol inspection timed out".to_owned()))?
-                .inspect_err(|_| refuse_stream(&mut send, &mut recv, CLOSE_HOST_BLOCKED))?;
-            }
-            let leftover = rx_buf.split().freeze();
-            if !leftover.is_empty() && !limits.tcp_bytes_allowed(leftover.len() as u64) {
-                return Err(BridgeError::Io(
-                    "client->upstream byte rate exceeded".to_owned(),
-                ));
-            }
-            let dialed = match proxy_controller.as_ref() {
-                Some(controller) => controller
-                    .connect_tcp(&hostname, port, limits.options.force_proxy, &limits.policy)
-                    .await
-                    .map(|(stream, _)| stream)
-                    .map_err(|e| BridgeError::Proxy(e.to_string())),
-                None if limits.options.force_proxy => Err(BridgeError::Proxy(
-                    "force_proxy requires proxy control".to_owned(),
-                )),
-                None => connector
-                    .connect(&hostname, port)
-                    .await
-                    .map_err(|e| BridgeError::Proxy(e.to_string())),
-            };
-            let tcp = match dialed {
-                Ok(tcp) => tcp,
-                Err(error) => {
-                    refuse_stream(&mut send, &mut recv, CLOSE_NETWORK_ERROR);
-                    return Err(error);
-                }
-            };
-            let (mut tcp_read, mut tcp_write) = tcp.into_split();
-
-            if leftover.has_remaining() {
-                tcp_write
-                    .write_all(&leftover)
-                    .await
-                    .map_err(|e| BridgeError::Io(format!("tcp write (initial): {e}")))?;
-            }
-
-            let idle = idle_limit(limits.options.stream_idle_timeout_ms, 600_000);
-            let activity = Activity::new();
-            let up_activity = activity.clone();
-            let limits_up = limits.clone();
-            let wt_to_tcp = async move {
-                let mut batch: Vec<Bytes> = Vec::with_capacity(WT_COALESCE_MAX_CHUNKS);
-                loop {
-                    let chunk = std::future::poll_fn(|cx| recv.poll_data(cx))
-                        .await
-                        .map_err(|e| BridgeError::Io(format!("wt recv: {e:?}")))?;
-                    // Whatever else the stream already holds goes out in the
-                    // same write: msquic hands over one receive at a time,
-                    // often a single packet's worth, and each upstream write
-                    // costs a system call. `end` is set when the stream is
-                    // over; the chunks taken before it are written first.
-                    let mut next = Ok(chunk);
-                    let mut batch_bytes = 0;
-                    let end = loop {
-                        match next {
-                            Ok(Some(mut b)) if b.has_remaining() => {
-                                if !limits_up.tcp_bytes_allowed(b.remaining() as u64) {
-                                    break Some(Err(BridgeError::Io(
-                                        "client->upstream byte rate exceeded".into(),
-                                    )));
-                                }
-                                batch_bytes += b.remaining();
-                                batch.push(b.copy_to_bytes(b.remaining()));
-                            }
-                            Ok(Some(_)) => {}
-                            Ok(None) => break Some(Ok(())),
-                            Err(e) => break Some(Err(BridgeError::Io(format!("wt recv: {e:?}")))),
-                        }
-                        if batch.len() >= WT_COALESCE_MAX_CHUNKS
-                            || batch_bytes >= WT_COALESCE_MAX_BYTES
-                        {
-                            break None;
-                        }
-                        let polled = {
-                            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-                            recv.poll_data(&mut cx)
-                        };
-                        next = match polled {
-                            std::task::Poll::Ready(result) => result,
-                            std::task::Poll::Pending => break None,
-                        };
-                    };
-                    if !batch.is_empty() {
-                        up_activity.touch();
-                        write_all_chunks(&mut tcp_write, &mut batch)
-                            .await
-                            .map_err(|e| BridgeError::Io(format!("tcp write: {e}")))?;
-                        batch.clear();
-                    }
-                    match end {
-                        None => {}
-                        Some(Ok(())) => {
-                            let _ = tcp_write.shutdown().await;
-                            return Ok::<(), BridgeError>(());
-                        }
-                        Some(Err(e)) => return Err(e),
-                    }
-                }
-            };
-            let down_activity = activity.clone();
-            let limits_down = limits.clone();
-            let tcp_to_wt = async move {
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    let n = tcp_read
-                        .read(&mut buf)
-                        .await
-                        .map_err(|e| BridgeError::Io(format!("tcp read: {e}")))?;
-                    if n == 0 {
-                        // The upstream finished cleanly, so finish the stream
-                        // too; dropping it would reset it, and the client would
-                        // read a truncated response as an error.
-                        std::future::poll_fn(|cx| send.poll_finish(cx))
-                            .await
-                            .map_err(|e| BridgeError::Io(format!("wt finish: {e:?}")))?;
-                        return Ok::<(), BridgeError>(());
-                    }
-                    down_activity.touch();
-                    if !limits_down.tcp_bytes_allowed(n as u64) {
-                        return Err(BridgeError::Io(
-                            "upstream->client byte rate exceeded".into(),
-                        ));
-                    }
-                    let mut chunk = Bytes::copy_from_slice(&buf[..n]);
-                    while chunk.has_remaining() {
-                        let wrote = std::future::poll_fn(|cx| send.poll_send(cx, &mut chunk))
-                            .await
-                            .map_err(|e| BridgeError::Io(format!("wt send: {e:?}")))?;
-                        if wrote == 0 {
-                            return Err(BridgeError::Io("wt send returned 0".into()));
-                        }
-                    }
-                }
-            };
-
-            tokio::select! {
-                result = async {
-                    let (a, b) = tokio::join!(wt_to_tcp, tcp_to_wt);
-                    a?;
-                    b
-                } => result,
-                _ = idle_expired(&activity, idle) => {
-                    debug!(host = ?hostname, port, "wisp: TCP bridge idle, closing");
-                    Ok(())
-                }
-            }
-        }
-        BidiStreamKind::WtProxySub { session_id } => {
-            let Some(registry) = wt_proxies else {
-                send.reset(0x04);
-                recv.stop_sending(0x04);
-                return Err(BridgeError::BadHeader(
-                    "WebTransport proxy extension was not negotiated".to_owned(),
-                ));
-            };
-            let Some(upstream) = registry.get(session_id) else {
-                send.reset(0x04);
-                recv.stop_sending(0x04);
-                return Err(BridgeError::BadHeader(format!(
-                    "unknown WT_PROXY_SUB session {session_id}"
-                )));
-            };
-            bridge_downstream_to_upstream(
-                (send, recv),
-                rx_buf.freeze(),
-                upstream,
-                header.priority,
-                limits,
-            )
-            .await
-        }
-    }
-}
-
-async fn bridge_downstream_to_upstream(
-    (mut downstream_send, mut downstream_recv): (WtBidiSend, WtBidiRecv),
-    initial: Bytes,
-    upstream: Arc<WtProxySession>,
-    priority: i32,
-    limits: &SessionLimits,
-) -> Result<(), BridgeError> {
-    if !limits.stream_open_allowed() {
-        downstream_send.reset(0x04);
-        downstream_recv.stop_sending(0x04);
-        return Err(BridgeError::Io(
-            "WebTransport proxy stream-open rate exceeded".to_owned(),
-        ));
-    }
-    let _permit = match upstream.stream_slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            downstream_send.reset(0x04);
-            downstream_recv.stop_sending(0x04);
-            return Err(BridgeError::Io(
-                "WebTransport proxy stream cap reached".to_owned(),
-            ));
-        }
-    };
-    let open_timeout =
-        Duration::from_millis(limits.options.connect_timeout_ms.unwrap_or(10_000).max(1));
-    let (mut upstream_send, mut upstream_recv) =
-        match tokio::time::timeout(open_timeout, upstream.session.open_bi()).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) => {
-                downstream_send.reset(0x03);
-                downstream_recv.stop_sending(0x03);
-                return Err(BridgeError::Io(format!(
-                    "upstream WebTransport stream open: {error}"
-                )));
-            }
-            Err(_) => {
-                downstream_send.reset(0x03);
-                downstream_recv.stop_sending(0x03);
-                return Err(BridgeError::Io(
-                    "upstream WebTransport stream open timed out".to_owned(),
-                ));
-            }
-        };
-    let _ = upstream_send.set_priority(priority);
-
-    if !initial.is_empty() {
-        if !limits.tcp_bytes_allowed(initial.len() as u64) {
-            return Err(BridgeError::Io(
-                "client->upstream byte rate exceeded".to_owned(),
-            ));
-        }
-        upstream_send
-            .write_all(&initial)
-            .await
-            .map_err(|e| BridgeError::Io(format!("upstream WT initial write: {e}")))?;
-    }
-
-    let idle = idle_limit(limits.options.stream_idle_timeout_ms, 600_000);
-    let activity = Activity::new();
-    let up_activity = activity.clone();
-    let upstream_cancel = upstream.cancel.clone();
-    let up_limits = limits.clone();
-    let downstream_to_upstream = async move {
-        loop {
-            let chunk = std::future::poll_fn(|cx| downstream_recv.poll_data(cx))
-                .await
-                .map_err(|e| BridgeError::Io(format!("downstream WT receive: {e:?}")))?;
-            match chunk {
-                Some(bytes) if bytes.has_remaining() => {
-                    up_activity.touch();
-                    if !up_limits.tcp_bytes_allowed(bytes.chunk().len() as u64) {
-                        return Err(BridgeError::Io(
-                            "client->upstream byte rate exceeded".to_owned(),
-                        ));
-                    }
-                    upstream_send
-                        .write_all(bytes.chunk())
-                        .await
-                        .map_err(|e| BridgeError::Io(format!("upstream WT write: {e}")))?;
-                }
-                Some(_) => {}
-                None => {
-                    upstream_send
-                        .shutdown()
-                        .await
-                        .map_err(|e| BridgeError::Io(format!("upstream WT finish: {e}")))?;
-                    return Ok::<(), BridgeError>(());
-                }
-            }
-        }
-    };
-    let down_activity = activity.clone();
-    let down_limits = limits.clone();
-    let upstream_to_downstream = async move {
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            let read = tokio::io::AsyncReadExt::read(&mut upstream_recv, &mut buffer)
-                .await
-                .map_err(|e| BridgeError::Io(format!("upstream WT read: {e}")))?;
-            if read == 0 {
-                std::future::poll_fn(|cx| downstream_send.poll_finish(cx))
-                    .await
-                    .map_err(|e| BridgeError::Io(format!("downstream WT finish: {e:?}")))?;
-                return Ok::<(), BridgeError>(());
-            }
-            down_activity.touch();
-            if !down_limits.tcp_bytes_allowed(read as u64) {
-                return Err(BridgeError::Io(
-                    "upstream->client byte rate exceeded".to_owned(),
-                ));
-            }
-            let mut chunk = Bytes::copy_from_slice(&buffer[..read]);
-            while chunk.has_remaining() {
-                let wrote = std::future::poll_fn(|cx| downstream_send.poll_send(cx, &mut chunk))
-                    .await
-                    .map_err(|e| BridgeError::Io(format!("downstream WT send: {e:?}")))?;
-                if wrote == 0 {
-                    return Err(BridgeError::Io("downstream WT send returned 0".to_owned()));
-                }
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = upstream_cancel.cancelled() => Ok(()),
-        _ = idle_expired(&activity, idle) => {
-            Err(BridgeError::Io("WT proxy stream idle timeout".to_owned()))
-        }
-        result = async {
-            let (a, b) = tokio::join!(downstream_to_upstream, upstream_to_downstream);
-            a?;
-            b
-        } => result,
-    }
-}
-
-fn pump_upstream_session(
-    registry: Arc<WtProxyRegistry>,
-    upstream: Arc<WtProxySession>,
-    downstream: Arc<WebTransportSession<MsQuicConnection, Bytes>>,
-    datagram_tx: mpsc::Sender<DatagramEgress>,
-    limits: SessionLimits,
-    tasks: TaskTracker,
-) {
-    let datagram_upstream = upstream.clone();
-    let datagram_limits = limits.clone();
-    tasks.spawn(async move {
-        loop {
-            let payload = tokio::select! {
-                _ = datagram_upstream.cancel.cancelled() => return,
-                result = datagram_upstream.session.read_datagram() => {
-                    match result {
-                        Ok(payload) => payload,
-                        Err(error) => {
-                            debug!(session_id = datagram_upstream.id, error = %error, "wisp: upstream WT datagram reader ended");
-                            return;
-                        }
-                    }
-                }
-            };
-            match datagram_limits.datagram_decision(payload.len() as u64) {
-                DatagramDecision::Allow => {}
-                DatagramDecision::Drop => continue,
-                DatagramDecision::Close => {
-                    datagram_upstream.close(0x04, b"datagram rate exceeded");
-                    return;
-                }
-            }
-            let frame = wisp_wire::encode_datagram(
-                datagram_class::NORMAL,
-                datagram_kind::WT_PROXY,
-                datagram_upstream.id,
-                &payload,
-            );
-            match datagram_tx.try_send(DatagramEgress::new(frame)) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    debug!(
-                        session_id = datagram_upstream.id,
-                        "wisp: WT proxy datagram egress queue full"
-                    );
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => return,
-            }
-        }
-    });
-
-    let stream_upstream = upstream.clone();
-    let stream_downstream = downstream.clone();
-    let stream_limits = limits.clone();
-    let stream_tasks = tasks.clone();
-    tasks.spawn(async move {
-        loop {
-            let accepted = tokio::select! {
-                _ = stream_upstream.cancel.cancelled() => return,
-                result = stream_upstream.session.accept_bi() => result,
-            };
-            let (mut upstream_send, mut upstream_recv) = match accepted {
-                Ok(stream) => stream,
-                Err(error) => {
-                    debug!(session_id = stream_upstream.id, error = %error, "wisp: upstream WT bidi accept ended");
-                    return;
-                }
-            };
-            if !stream_limits.stream_open_allowed() {
-                debug!(
-                    session_id = stream_upstream.id,
-                    "wisp: upstream WT bidi rejected by stream-open limit"
-                );
-                let _ = upstream_send.reset(0x04);
-                let _ = upstream_recv.stop(0x04);
-                continue;
-            }
-            let permit = match stream_upstream.stream_slots.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    debug!(
-                        session_id = stream_upstream.id,
-                        "wisp: upstream WT bidi rejected by stream cap"
-                    );
-                    let _ = upstream_send.reset(0x04);
-                    let _ = upstream_recv.stop(0x04);
-                    continue;
-                }
-            };
-            let downstream = stream_downstream.clone();
-            let upstream = stream_upstream.clone();
-            let limits = stream_limits.clone();
-            let priority = upstream_send.priority().unwrap_or(0);
-            stream_tasks.spawn(async move {
-                let open_timeout = Duration::from_millis(
-                    limits.options.connect_timeout_ms.unwrap_or(10_000).max(1),
-                );
-                let downstream_bidi = match tokio::time::timeout(
-                    open_timeout,
-                    downstream.open_bi(downstream.session_id()),
-                )
-                .await
-                {
-                    Ok(Ok(stream)) => stream,
-                    Ok(Err(error)) => {
-                        debug!(session_id = upstream.id, error = ?error, "wisp: downstream WT bidi open failed");
-                        return;
-                    }
-                    Err(_) => {
-                        debug!(
-                            session_id = upstream.id,
-                            "wisp: downstream WT bidi open timed out"
-                        );
-                        return;
-                    }
-                };
-                let (mut downstream_send, downstream_recv) =
-                    H3BidiStream::<Bytes>::split(downstream_bidi);
-                let mut header =
-                    wisp_wire::encode_wt_proxy_sub_stream_header(upstream.id, priority);
-                while header.has_remaining() {
-                    match std::future::poll_fn(|cx| downstream_send.poll_send(cx, &mut header))
-                        .await
-                    {
-                        Ok(0) | Err(_) => return,
-                        Ok(_) => {}
-                    }
-                }
-                if let Err(error) = bridge_upstream_to_downstream(
-                    (upstream_send, upstream_recv),
-                    (downstream_send, downstream_recv),
-                    upstream,
-                    limits,
-                    permit,
-                )
-                .await
-                {
-                    debug!(error = %error, "wisp: upstream-initiated WT stream bridge ended");
-                }
-            });
-        }
-    });
-
-    let uni_upstream = upstream.clone();
-    tasks.spawn(async move {
-        loop {
-            let accepted = tokio::select! {
-                _ = uni_upstream.cancel.cancelled() => return,
-                result = uni_upstream.session.accept_uni() => result,
-            };
-            match accepted {
-                Ok(mut stream) => {
-                    let _ = stream.stop(0x04);
-                    debug!(session_id = uni_upstream.id, "wisp: upstream unidirectional WT stream rejected; wisp-wt proxy carries bidi substreams");
-                }
-                Err(_) => return,
-            }
-        }
-    });
-
-    tasks.spawn(async move {
-        let closed = upstream.session.closed().await;
-        let (code, reason) = match closed {
-            web_transport_quinn::SessionError::WebTransportError(
-                web_transport_quinn::WebTransportError::Closed(code, reason),
-            ) => (code, clamp_close_reason(&reason)),
-            error => (0, clamp_close_reason(&error.to_string())),
-        };
-        registry.remove(upstream.id, code, reason.as_bytes());
-        send_wt_uni_reply(
-            downstream,
-            wisp_wire::encode_wt_proxy_close_frame(upstream.id, code, &reason),
-        )
-        .await;
-    });
-}
-
-async fn bridge_upstream_to_downstream(
-    (mut upstream_send, mut upstream_recv): (
-        web_transport_quinn::SendStream,
-        web_transport_quinn::RecvStream,
-    ),
-    (mut downstream_send, mut downstream_recv): (WtBidiSend, WtBidiRecv),
-    upstream: Arc<WtProxySession>,
-    limits: SessionLimits,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-) -> Result<(), BridgeError> {
-    let idle = idle_limit(limits.options.stream_idle_timeout_ms, 600_000);
-    let activity = Activity::new();
-    let up_activity = activity.clone();
-    let up_limits = limits.clone();
-    let downstream_to_upstream = async move {
-        loop {
-            let chunk = std::future::poll_fn(|cx| downstream_recv.poll_data(cx))
-                .await
-                .map_err(|e| BridgeError::Io(format!("downstream WT receive: {e:?}")))?;
-            match chunk {
-                Some(bytes) if bytes.has_remaining() => {
-                    up_activity.touch();
-                    if !up_limits.tcp_bytes_allowed(bytes.chunk().len() as u64) {
-                        return Err(BridgeError::Io(
-                            "client->upstream byte rate exceeded".to_owned(),
-                        ));
-                    }
-                    upstream_send
-                        .write_all(bytes.chunk())
-                        .await
-                        .map_err(|e| BridgeError::Io(format!("upstream WT write: {e}")))?;
-                }
-                Some(_) => {}
-                None => {
-                    upstream_send
-                        .shutdown()
-                        .await
-                        .map_err(|e| BridgeError::Io(format!("upstream WT finish: {e}")))?;
-                    return Ok::<(), BridgeError>(());
-                }
-            }
-        }
-    };
-    let down_activity = activity.clone();
-    let down_limits = limits;
-    let upstream_to_downstream = async move {
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            let read = tokio::io::AsyncReadExt::read(&mut upstream_recv, &mut buffer)
-                .await
-                .map_err(|e| BridgeError::Io(format!("upstream WT read: {e}")))?;
-            if read == 0 {
-                std::future::poll_fn(|cx| downstream_send.poll_finish(cx))
-                    .await
-                    .map_err(|e| BridgeError::Io(format!("downstream WT finish: {e:?}")))?;
-                return Ok::<(), BridgeError>(());
-            }
-            down_activity.touch();
-            if !down_limits.tcp_bytes_allowed(read as u64) {
-                return Err(BridgeError::Io(
-                    "upstream->client byte rate exceeded".to_owned(),
-                ));
-            }
-            let mut chunk = Bytes::copy_from_slice(&buffer[..read]);
-            while chunk.has_remaining() {
-                let wrote = std::future::poll_fn(|cx| downstream_send.poll_send(cx, &mut chunk))
-                    .await
-                    .map_err(|e| BridgeError::Io(format!("downstream WT send: {e:?}")))?;
-                if wrote == 0 {
-                    return Err(BridgeError::Io("downstream WT send returned 0".to_owned()));
-                }
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = upstream.cancel.cancelled() => Ok(()),
-        _ = idle_expired(&activity, idle) => {
-            Err(BridgeError::Io("WT proxy stream idle timeout".to_owned()))
-        }
-        result = async {
-            let (a, b) = tokio::join!(downstream_to_upstream, upstream_to_downstream);
-            a?;
-            b
-        } => result,
-    }
-}
-
-async fn send_wt_uni_reply(
-    session: Arc<WebTransportSession<MsQuicConnection, Bytes>>,
-    mut frame: Bytes,
-) {
-    let mut stream = match session.open_uni(session.session_id()).await {
-        Ok(stream) => stream,
-        Err(error) => {
-            debug!(error = ?error, "wisp: WT proxy uni reply open failed");
-            return;
-        }
-    };
-    while frame.has_remaining() {
-        match std::future::poll_fn(|cx| stream.poll_send(cx, &mut frame)).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-    }
-    let _ = std::future::poll_fn(|cx| stream.poll_finish(cx)).await;
-}
-
-fn public_proxy_error(error: &WtProxyError) -> String {
-    match error {
-        WtProxyError::InvalidUrl(_) => "invalid upstream URL",
-        WtProxyError::Destination(_) => "upstream destination rejected",
-        WtProxyError::SessionLimit => "upstream session limit reached",
-        WtProxyError::Timeout => "upstream connection timed out",
-        WtProxyError::Tls(_) | WtProxyError::NoTrustRoots | WtProxyError::Connect(_) => {
-            "upstream connection failed"
-        }
-        WtProxyError::SessionIdsExhausted => "upstream session ids exhausted",
-    }
-    .to_owned()
-}
-
-fn clamp_close_reason(reason: &str) -> String {
-    const MAX_REASON_BYTES: usize = 1024;
-    if reason.len() <= MAX_REASON_BYTES {
-        return reason.to_owned();
-    }
-    let mut end = MAX_REASON_BYTES;
-    while !reason.is_char_boundary(end) {
-        end -= 1;
-    }
-    reason[..end].to_owned()
-}
-
-#[derive(Debug, Error)]
-enum BridgeError {
-    #[error("io: {0}")]
-    Io(String),
-    #[error("proxy: {0}")]
-    Proxy(String),
-    #[error("bad stream header: {0}")]
-    BadHeader(String),
-}
-
 /// Side-effect surface for the post-handshake control bidi.
 struct BridgeSink {
     flows: Arc<UdpFlowRegistry>,
@@ -2527,13 +1473,13 @@ struct BridgeSink {
 /// UDP_OPEN gets exactly one reply (UDP_OPENED, or UDP_CLOSE with a reason),
 /// queued after the reply to the UDP_OPEN before it, however long each bind
 /// takes.
-struct UdpReplyTurn {
-    after: Option<oneshot::Receiver<()>>,
-    done: oneshot::Sender<()>,
+pub(crate) struct UdpReplyTurn {
+    pub(crate) after: Option<oneshot::Receiver<()>>,
+    pub(crate) done: oneshot::Sender<()>,
 }
 
 impl UdpReplyTurn {
-    async fn reply(self, control_writer: &mpsc::Sender<Bytes>, frame: Bytes) {
+    pub(crate) async fn reply(self, control_writer: &mpsc::Sender<Bytes>, frame: Bytes) {
         if let Some(after) = self.after {
             // An error means the earlier turn was dropped without replying,
             // which also frees this one.
@@ -3013,302 +1959,4 @@ enum HandlerError {
     Handshake(#[from] HandshakeError),
     #[error("control: {0}")]
     Control(String),
-}
-
-/// Wraps the first bidi stream of a WT session as the wisp-wt control bidi.
-struct WtControlIo<C, B>
-where
-    C: h3::quic::Connection<B>,
-    B: Buf,
-{
-    bidi: h3_webtransport::stream::BidiStream<C::BidiStream, B>,
-    rx_buf: BytesMut,
-}
-
-impl<C, B> WtControlIo<C, B>
-where
-    C: h3::quic::Connection<B>,
-    B: Buf,
-{
-    fn new(bidi: h3_webtransport::stream::BidiStream<C::BidiStream, B>) -> Self {
-        Self {
-            bidi,
-            rx_buf: BytesMut::with_capacity(4096),
-        }
-    }
-
-    fn into_inner(
-        self,
-    ) -> (
-        h3_webtransport::stream::BidiStream<C::BidiStream, B>,
-        BytesMut,
-    ) {
-        (self.bidi, self.rx_buf)
-    }
-}
-
-#[async_trait::async_trait]
-impl<C> ControlIo for WtControlIo<C, Bytes>
-where
-    C: h3::quic::Connection<Bytes> + Send,
-    C::BidiStream: h3::quic::SendStreamUnframed<Bytes> + Send,
-{
-    async fn read_frame(&mut self) -> Result<Bytes, ControlIoError> {
-        loop {
-            if self.rx_buf.len() >= 4 {
-                let len = u32::from_le_bytes([
-                    self.rx_buf[0],
-                    self.rx_buf[1],
-                    self.rx_buf[2],
-                    self.rx_buf[3],
-                ]) as usize;
-                if len > MAX_CONTROL_FRAME_BYTES {
-                    return Err(ControlIoError::Io(format!(
-                        "control frame length {len} exceeds cap {MAX_CONTROL_FRAME_BYTES}"
-                    )));
-                }
-                if self.rx_buf.len() >= 4 + len {
-                    let _ = self.rx_buf.split_to(4);
-                    let body = self.rx_buf.split_to(len).freeze();
-                    return Ok(body);
-                }
-            }
-            let chunk = std::future::poll_fn(|cx| self.bidi.poll_data(cx))
-                .await
-                .map_err(|e| ControlIoError::Io(format!("{e:?}")))?;
-            match chunk {
-                Some(buf) => self.rx_buf.extend_from_slice(buf.chunk()),
-                None => return Err(ControlIoError::Closed),
-            }
-        }
-    }
-
-    async fn write_frame(&mut self, frame: Bytes) -> Result<(), ControlIoError> {
-        let mut remaining = frame;
-        while remaining.has_remaining() {
-            let n = std::future::poll_fn(|cx| self.bidi.poll_send(cx, &mut remaining))
-                .await
-                .map_err(|e| ControlIoError::Io(format!("{e:?}")))?;
-            if n == 0 {
-                return Err(ControlIoError::Io("zero-byte write".into()));
-            }
-        }
-        Ok(())
-    }
-}
-
-type WtBidiRecv = <h3_webtransport::stream::BidiStream<
-    <MsQuicConnection as h3::quic::OpenStreams<Bytes>>::BidiStream,
-    Bytes,
-> as h3::quic::BidiStream<Bytes>>::RecvStream;
-type WtBidiSend = <h3_webtransport::stream::BidiStream<
-    <MsQuicConnection as h3::quic::OpenStreams<Bytes>>::BidiStream,
-    Bytes,
-> as h3::quic::BidiStream<Bytes>>::SendStream;
-
-struct WtControlReader<C, B>
-where
-    C: h3::quic::Connection<B>,
-    B: Buf,
-{
-    recv: WtBidiRecv,
-    rx_buf: BytesMut,
-    _phantom: std::marker::PhantomData<(C, B)>,
-}
-
-impl WtControlReader<MsQuicConnection, Bytes> {
-    fn new(recv: WtBidiRecv, rx_buf: BytesMut) -> Self {
-        Self {
-            recv,
-            rx_buf,
-            _phantom: std::marker::PhantomData,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl ControlIo for WtControlReader<MsQuicConnection, Bytes> {
-    async fn read_frame(&mut self) -> Result<Bytes, ControlIoError> {
-        loop {
-            if self.rx_buf.len() >= 4 {
-                let len = u32::from_le_bytes([
-                    self.rx_buf[0],
-                    self.rx_buf[1],
-                    self.rx_buf[2],
-                    self.rx_buf[3],
-                ]) as usize;
-                if len > MAX_CONTROL_FRAME_BYTES {
-                    return Err(ControlIoError::Io(format!(
-                        "control frame length {len} exceeds cap {MAX_CONTROL_FRAME_BYTES}"
-                    )));
-                }
-                if self.rx_buf.len() >= 4 + len {
-                    let _ = self.rx_buf.split_to(4);
-                    return Ok(self.rx_buf.split_to(len).freeze());
-                }
-            }
-            let chunk = std::future::poll_fn(|cx| self.recv.poll_data(cx))
-                .await
-                .map_err(|e| ControlIoError::Io(format!("{e:?}")))?;
-            match chunk {
-                Some(b) => self.rx_buf.extend_from_slice(b.chunk()),
-                None => return Err(ControlIoError::Closed),
-            }
-        }
-    }
-
-    async fn write_frame(&mut self, _frame: Bytes) -> Result<(), ControlIoError> {
-        Err(ControlIoError::Io(
-            "WtControlReader is read-only; writes are routed through BridgeSink".into(),
-        ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn coalesced_chunks_survive_short_writes_in_order() {
-        // A 7-byte pipe takes every write short, often partway into a chunk.
-        let (mut writer, mut reader) = tokio::io::duplex(7);
-        let mut expected = Vec::new();
-        let mut chunks: Vec<Bytes> = (0..40u8)
-            .map(|i| {
-                let chunk: Vec<u8> = (0..(i % 11 + 1)).map(|j| i.wrapping_mul(31) ^ j).collect();
-                expected.extend_from_slice(&chunk);
-                Bytes::from(chunk)
-            })
-            .collect();
-        let read = tokio::spawn(async move {
-            let mut got = Vec::new();
-            reader.read_to_end(&mut got).await.map(|_| got)
-        });
-        write_all_chunks(&mut writer, &mut chunks).await.unwrap();
-        drop(writer);
-        assert_eq!(read.await.unwrap().unwrap(), expected);
-    }
-
-    #[test]
-    fn wt_stream_caps_release_slots_on_drop() {
-        let options = WispServerOptions {
-            stream_limit_total: 1,
-            stream_limit_per_host: 1,
-            ..WispServerOptions::default()
-        };
-        let caps = Arc::new(WtStreamCaps::new(&options));
-
-        let guard = caps.try_acquire("example.com".to_owned()).unwrap();
-        assert!(caps.try_acquire("other.example".to_owned()).is_none());
-        drop(guard);
-        assert!(caps.try_acquire("other.example".to_owned()).is_some());
-    }
-
-    #[test]
-    fn idle_limit_treats_zero_as_disabled() {
-        assert_eq!(idle_limit(None, 600_000), Some(Duration::from_secs(600)));
-        assert_eq!(
-            idle_limit(Some(2_000), 600_000),
-            Some(Duration::from_secs(2))
-        );
-        assert_eq!(idle_limit(Some(0), 600_000), None);
-    }
-
-    #[tokio::test]
-    async fn idle_timer_counts_activity_from_either_direction() {
-        let activity = Activity::new();
-        let idle = Some(Duration::from_millis(400));
-        let expired = idle_expired(&activity, idle);
-        tokio::pin!(expired);
-        // Traffic every 100 ms, from whichever pump, keeps a 400 ms timer from
-        // firing for well past 400 ms.
-        for _ in 0..8 {
-            tokio::select! {
-                _ = &mut expired => panic!("an active stream must not idle out"),
-                _ = tokio::time::sleep(Duration::from_millis(100)) => activity.touch(),
-            }
-        }
-        tokio::time::timeout(Duration::from_secs(5), &mut expired)
-            .await
-            .expect("a quiet stream idles out");
-    }
-
-    #[tokio::test]
-    async fn zero_idle_timeout_never_fires() {
-        let activity = Activity::new();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), idle_expired(&activity, None))
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn udp_open_replies_keep_request_order() {
-        let (writer, mut replies) = mpsc::channel::<Bytes>(8);
-        let mut tail: Option<oneshot::Receiver<()>> = None;
-        let mut turn = || {
-            let (done, next) = oneshot::channel();
-            UdpReplyTurn {
-                after: tail.replace(next),
-                done,
-            }
-        };
-        let (first, second, third) = (turn(), turn(), turn());
-        // The later opens finish first; their replies still wait their turn.
-        let late = tokio::spawn({
-            let writer = writer.clone();
-            async move {
-                third.reply(&writer, Bytes::from_static(b"3")).await;
-            }
-        });
-        let middle = tokio::spawn({
-            let writer = writer.clone();
-            async move {
-                second.reply(&writer, Bytes::from_static(b"2")).await;
-            }
-        });
-        tokio::task::yield_now().await;
-        assert!(
-            replies.try_recv().is_err(),
-            "nothing before the first reply"
-        );
-        first.reply(&writer, Bytes::from_static(b"1")).await;
-        late.await.unwrap();
-        middle.await.unwrap();
-        let order: Vec<Bytes> = std::iter::from_fn(|| replies.try_recv().ok()).collect();
-        assert_eq!(order, [&b"1"[..], b"2", b"3"]);
-    }
-
-    #[tokio::test]
-    async fn dropped_udp_reply_turn_frees_the_next() {
-        let (writer, mut replies) = mpsc::channel::<Bytes>(8);
-        let (done, next) = oneshot::channel();
-        drop(done);
-        let (later_done, _) = oneshot::channel();
-        UdpReplyTurn {
-            after: Some(next),
-            done: later_done,
-        }
-        .reply(&writer, Bytes::from_static(b"after a cancelled open"))
-        .await;
-        assert_eq!(
-            replies.try_recv().unwrap(),
-            Bytes::from_static(b"after a cancelled open")
-        );
-    }
-
-    #[test]
-    fn wt_stream_caps_apply_per_host_limit() {
-        let options = WispServerOptions {
-            stream_limit_total: 3,
-            stream_limit_per_host: 1,
-            ..WispServerOptions::default()
-        };
-        let caps = Arc::new(WtStreamCaps::new(&options));
-
-        let _first = caps.try_acquire("example.com".to_owned()).unwrap();
-        assert!(caps.try_acquire("example.com".to_owned()).is_none());
-        assert!(caps.try_acquire("other.example".to_owned()).is_some());
-    }
 }

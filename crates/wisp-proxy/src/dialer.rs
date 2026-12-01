@@ -28,20 +28,21 @@ impl DestinationResolver {
 
     pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, ProxyError> {
         let host = self.policy.check_host(host, port)?;
-        self.resolve_normalized(host, port).await
+        self.resolve_checked(&host, port).await
     }
 
     pub async fn resolve_udp(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, ProxyError> {
         let host = self.policy.check_udp_host(host, port)?;
-        self.resolve_normalized(host, port).await
+        self.resolve_checked(&host, port).await
     }
 
-    async fn resolve_normalized(
+    /// Resolves a destination already normalized and verified by [`HostPolicy`].
+    pub async fn resolve_checked(
         &self,
-        host: NormalizedHost,
+        host: &NormalizedHost,
         port: u16,
     ) -> Result<Vec<SocketAddr>, ProxyError> {
-        let mut addrs = self.policy.resolve_checked(&host, port).await?;
+        let mut addrs = self.policy.resolve_checked(host, port).await?;
         if matches!(self.policy.dns.method, DnsMethod::Lookup) {
             addrs.truncate(1);
         }
@@ -72,7 +73,21 @@ impl TcpConnector {
     }
 
     pub async fn connect(&self, host: &str, port: u16) -> Result<TcpStream, ProxyError> {
-        let mut addrs = self.destination.resolve(host, port).await?;
+        let addrs = self.destination.resolve(host, port).await?;
+        self.dial_addrs(addrs).await
+    }
+
+    /// Connects to a destination already normalized and checked by [`HostPolicy`].
+    pub async fn connect_checked(
+        &self,
+        host: &NormalizedHost,
+        port: u16,
+    ) -> Result<TcpStream, ProxyError> {
+        let addrs = self.destination.resolve_checked(host, port).await?;
+        self.dial_addrs(addrs).await
+    }
+
+    async fn dial_addrs(&self, mut addrs: Vec<SocketAddr>) -> Result<TcpStream, ProxyError> {
         interleave_families(
             &mut addrs,
             matches!(

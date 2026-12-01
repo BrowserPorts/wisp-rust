@@ -17,10 +17,15 @@
 #![deny(unsafe_code)]
 
 pub mod control;
+mod control_io;
 pub mod handshake;
+mod limits;
 pub mod policy;
 pub mod serve;
 pub mod session;
+mod stream_bridge;
+#[cfg(test)]
+mod tests;
 pub mod tunnel_flow;
 pub mod udp_flow;
 pub mod wt_proxy;

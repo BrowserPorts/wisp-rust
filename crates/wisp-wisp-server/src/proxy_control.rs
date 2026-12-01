@@ -263,7 +263,7 @@ impl ProxyController {
 
     /// Like [`Self::connect_tcp`], but reuses a destination that [`HostPolicy`]
     /// has already normalized and authorized.
-    pub(crate) async fn connect_tcp_checked(
+    pub async fn connect_tcp_checked(
         &self,
         host: &NormalizedHost,
         raw_host: &str,
