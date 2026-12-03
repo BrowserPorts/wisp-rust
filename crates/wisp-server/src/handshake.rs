@@ -15,7 +15,8 @@ use std::collections::HashSet;
 use thiserror::Error;
 use wisp_wire::{
     decode_frame_body, encode_info_frame, encode_ready_frame, frame_type, parse_extensions,
-    parse_info_payload, Extension, ExtensionRegistry, IpTunnel, Udp, WireError,
+    parse_info_payload, parse_wt_proxy_caps, Extension, ExtensionRegistry, IpTunnel, Udp,
+    WebTransportProxy, WireError,
 };
 
 use crate::session::SessionContext;
@@ -49,6 +50,8 @@ pub enum HandshakeError {
 pub struct HandshakeOutcome {
     /// Extension ids intersection of client INFO and server INFO.
     pub negotiated: HashSet<u8>,
+    /// Negotiated `WEBTRANSPORT_PROXY` (`0x02`) capability bitmask.
+    pub wt_proxy_caps: u32,
 }
 
 /// Build the default registry with only fully implemented extensions.
@@ -106,12 +109,33 @@ pub async fn negotiate_handshake_with(
         }
     }
 
+    let wt_proxy_caps = if negotiated.contains(&WebTransportProxy::ID) {
+        let server_caps = registry
+            .entries()
+            .iter()
+            .find(|e| e.id == WebTransportProxy::ID)
+            .map(|e| parse_wt_proxy_caps(&e.payload))
+            .unwrap_or(0);
+        let client_caps = client_exts
+            .iter()
+            .find(|e| e.id == WebTransportProxy::ID)
+            .map(|e| parse_wt_proxy_caps(&e.payload))
+            .unwrap_or(0);
+        server_caps & client_caps
+    } else {
+        0
+    };
+
     io.write_frame(encode_info_frame(registry.entries()))
         .await?;
     io.write_frame(encode_ready_frame()).await?;
     ctx.negotiated = negotiated.clone();
     ctx.ip_tunnel = ip_tunnel;
-    Ok(HandshakeOutcome { negotiated })
+    ctx.wt_proxy_caps = wt_proxy_caps;
+    Ok(HandshakeOutcome {
+        negotiated,
+        wt_proxy_caps,
+    })
 }
 
 #[cfg(test)]
@@ -330,5 +354,55 @@ mod tests {
             .unwrap();
         assert!(outcome.negotiated.contains(&WebTransportProxy::ID));
         assert!(ctx.has::<WebTransportProxy>());
+        assert_eq!(outcome.wt_proxy_caps, 0);
+        assert_eq!(ctx.wt_proxy_caps, 0);
+    }
+
+    #[tokio::test]
+    async fn negotiates_wt_proxy_capability_bitmask() {
+        use wisp_wire::{encode_wt_proxy_caps, wt_proxy_cap};
+
+        // Server advertises UNI_STREAMS | OPENED_MAX_DATAGRAM (no CERT_HASHES).
+        let server_caps = wt_proxy_cap::UNI_STREAMS | wt_proxy_cap::OPENED_MAX_DATAGRAM;
+        let mut registry = ExtensionRegistry::new();
+        registry.register_raw(WebTransportProxy::ID, encode_wt_proxy_caps(server_caps));
+
+        // Client advertises all three bits -> intersection drops CERT_HASHES.
+        let (mut server_io, mut client_io) = pair();
+        let mut ctx = make_ctx();
+        let client_caps = wt_proxy_cap::CERT_HASHES
+            | wt_proxy_cap::UNI_STREAMS
+            | wt_proxy_cap::OPENED_MAX_DATAGRAM;
+        let client_info = encode_info_frame(&[ExtensionEntry {
+            id: WebTransportProxy::ID,
+            payload: encode_wt_proxy_caps(client_caps),
+        }]);
+        client_io
+            .write_frame(strip_len(&client_info))
+            .await
+            .unwrap();
+        let outcome = negotiate_handshake_with(&mut server_io, &mut ctx, &registry)
+            .await
+            .unwrap();
+        assert_eq!(outcome.wt_proxy_caps, server_caps);
+        assert_eq!(ctx.wt_proxy_caps, server_caps);
+
+        // Legacy client (empty payload) negotiates 0 caps even when server advertises caps.
+        let (mut server_io, mut client_io) = pair();
+        let mut ctx = make_ctx();
+        let legacy_info = encode_info_frame(&[ExtensionEntry {
+            id: WebTransportProxy::ID,
+            payload: Bytes::new(),
+        }]);
+        client_io
+            .write_frame(strip_len(&legacy_info))
+            .await
+            .unwrap();
+        let outcome = negotiate_handshake_with(&mut server_io, &mut ctx, &registry)
+            .await
+            .unwrap();
+        assert!(outcome.negotiated.contains(&WebTransportProxy::ID));
+        assert_eq!(outcome.wt_proxy_caps, 0);
+        assert_eq!(ctx.wt_proxy_caps, 0);
     }
 }

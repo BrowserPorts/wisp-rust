@@ -179,9 +179,10 @@ endpoint           = "/wisp/"          # the extended-CONNECT :path
 cert_path          = "/etc/wispd/tls/fullchain.pem"
 key_path           = "/etc/wispd/tls/privkey.pem"
 max_datagram_bytes = 1200              # RFC 9221 max; msquic caps to MTU minus overhead
-webtransport_proxy_enabled         = false
-max_proxy_sessions_per_connection = 4
-max_proxy_substreams_per_session   = 64
+webtransport_proxy_enabled           = false
+webtransport_proxy_allow_cert_hashes = false
+max_proxy_sessions_per_connection    = 4
+max_proxy_substreams_per_session     = 64
 
 # ============================================================================
 # [ip_tunnel] — IP packets over Wisp (extension 0xF3, IP_TUNNEL)

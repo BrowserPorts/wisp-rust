@@ -54,8 +54,37 @@
 //! [`stream_kind`]:
 //!
 //! - `TCP = 0x01`: `[port:u16 LE][hostLen:u16 LE][hostname]`.
-//! - `WT_PROXY_SUB = 0x02`: `[sessionId:u32 LE]`.
-//! - `WT_PROXY_UNI = 0x03`: `[sessionId:u32 LE]`.
+//! - `WT_PROXY_SUB = 0x02`: `[sessionId:u32 LE]`. Bidirectional substream
+//!   bridged to an upstream WebTransport bidi stream (either direction).
+//! - `WT_PROXY_UNI = 0x03`: `[sessionId:u32 LE]`. Unidirectional substream
+//!   carried over a WebTransport bidi stream (either direction) so both peers
+//!   can route by `sessionId` and priority:
+//!   - Client→server (`WT_PROXY_UNI`): client writes data on the send half and
+//!     the server relays it onto an upstream uni stream; the unused server→client
+//!     half finishes cleanly on EOF (or resets on error).
+//!   - Server→client (`WT_PROXY_UNI`, only when [`wt_proxy_cap::UNI_STREAMS`] is
+//!     negotiated): server relays an upstream uni stream on the send half with
+//!     priority `0` (WebTransport uni streams carry no priority header) and stops
+//!     the unused receive half with WebTransport error code `0`.
+//!
+//! ### WebTransport proxy control frames (`extension::WEBTRANSPORT_PROXY = 0x02`)
+//!
+//! The `WEBTRANSPORT_PROXY` INFO extension payload carries a little-endian
+//! capability bitmask `[caps:u32 LE]` (see [`wt_proxy_cap`]); an empty payload
+//! represents `0` (legacy peer).
+//!
+//! - `WT_PROXY_OPEN = 0x08` (C→S):
+//!   `[urlLen:u16 LE][url:urlLen bytes]` optionally followed by
+//!   `[hashCount:u8]([hashLen:u8][hash:hashLen bytes])*`. Up to
+//!   [`MAX_WT_PROXY_CERT_HASHES`] entries are permitted. Entries with
+//!   `hashLen != 32` are ignored as unknown hash algorithms; if `hashCount > 0`
+//!   but no 32-byte SHA-256 digests remain, the server fails closed.
+//! - `WT_PROXY_OPENED = 0x09` (S→C, on a server→client uni stream):
+//!   - Legacy (`OPENED_MAX_DATAGRAM` not negotiated): `[sessionId:u32 LE]`.
+//!   - Negotiated (`OPENED_MAX_DATAGRAM` set): `[sessionId:u32 LE][maxDatagramSize:u32 LE]`.
+//! - `WT_PROXY_CLOSE = 0x0a` (either direction):
+//!   `[sessionId:u32 LE][code:u32 LE][reasonLen:u16 LE][reason]`. `sessionId == 0`
+//!   signals a failed `WT_PROXY_OPEN`.
 //!
 //! ### Per-flow UDP uni stream (server↔client, always available)
 //!
@@ -138,6 +167,33 @@ pub mod extension {
     pub const IP_TUNNEL: u8 = 0xf3;
 }
 
+/// Capability bits carried in the `[caps:u32 LE]` payload of the
+/// [`extension::WEBTRANSPORT_PROXY`] (`0x02`) INFO extension. An empty payload
+/// denotes `0` (legacy peer).
+pub mod wt_proxy_cap {
+    /// Peer supports `serverCertificateHashes` pinning in `WT_PROXY_OPEN`.
+    pub const CERT_HASHES: u32 = 1 << 0;
+    /// Peer supports unidirectional proxied streams via `WT_PROXY_UNI` (`0x03`).
+    pub const UNI_STREAMS: u32 = 1 << 1;
+    /// Peer supports 8-byte `WT_PROXY_OPENED` carrying `[sessionId:u32 LE][maxDatagramSize:u32 LE]`.
+    pub const OPENED_MAX_DATAGRAM: u32 = 1 << 2;
+}
+
+/// Encode a `WEBTRANSPORT_PROXY` extension capability bitmask (`[caps:u32 LE]`).
+pub fn encode_wt_proxy_caps(caps: u32) -> Bytes {
+    Bytes::copy_from_slice(&caps.to_le_bytes())
+}
+
+/// Parse a `WEBTRANSPORT_PROXY` extension payload into a capability bitmask.
+/// An empty (or `< 4` byte) payload returns `0` for legacy peers.
+pub fn parse_wt_proxy_caps(payload: &[u8]) -> u32 {
+    if payload.len() >= 4 {
+        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+    } else {
+        0
+    }
+}
+
 /// A negotiable wisp-wt extension.
 ///
 /// Each extension is a zero-sized type with two associated constants. The
@@ -179,8 +235,11 @@ impl Extension for Udp {
 }
 
 /// 0x02 — Upstream WebTransport proxy. When negotiated, the server bridges
-/// `WT_PROXY_OPEN` to an upstream WT session and forwards client-opened sub
-/// streams onto it.
+/// `WT_PROXY_OPEN` to an upstream WT session and forwards bidirectional
+/// substreams (`WT_PROXY_SUB`), datagrams (`datagram_kind::WT_PROXY`), and
+/// (when negotiated via [`wt_proxy_cap`]) unidirectional streams
+/// (`WT_PROXY_UNI`), pinned certificate hashes (`CERT_HASHES`), and upstream
+/// `maxDatagramSize` in `WT_PROXY_OPENED` (`OPENED_MAX_DATAGRAM`).
 pub struct WebTransportProxy;
 impl Extension for WebTransportProxy {
     const ID: u8 = extension::WEBTRANSPORT_PROXY;
@@ -279,12 +338,14 @@ pub enum WireError {
     WtProxyOpenUrlTooShort,
     #[error("wisp-wt WT_PROXY_OPEN url not utf-8")]
     WtProxyOpenUrlNotUtf8,
+    #[error("wisp-wt WT_PROXY_OPEN url exceeds 65535 bytes")]
+    WtProxyOpenUrlTooLong,
     #[error("wisp-wt WT_PROXY_OPEN too many cert hashes: {0}")]
-    WtProxyOpenTooManyCertHashes(u8),
+    WtProxyOpenTooManyCertHashes(usize),
     #[error("wisp-wt WT_PROXY_OPEN cert hash truncated")]
     WtProxyOpenCertHashTooShort,
-    #[error("wisp-wt WT_PROXY_OPEN invalid cert hash length: {0}")]
-    WtProxyOpenInvalidCertHashLen(u8),
+    #[error("wisp-wt WT_PROXY_OPEN trailing bytes after cert hashes")]
+    WtProxyOpenTrailingBytes,
     #[error("wisp-wt WT_PROXY_OPENED too short")]
     WtProxyOpenedTooShort,
     #[error("wisp-wt WT_PROXY_CLOSE too short")]
@@ -358,10 +419,38 @@ pub struct TunnelClose {
     pub reason: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WtProxyOpenFrame {
     pub url: String,
     pub cert_hashes: Vec<[u8; 32]>,
+    /// `true` when the wire frame included at least one certificate hash entry
+    /// (`hashCount > 0`), even if none were recognized 32-byte SHA-256 digests.
+    /// Consumers must fail closed when `had_cert_hashes && cert_hashes.is_empty()`
+    /// rather than falling back to platform CA roots.
+    pub had_cert_hashes: bool,
+}
+
+impl std::fmt::Debug for WtProxyOpenFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_url = match self.url.split_once('?') {
+            Some((prefix, _)) => format!("{prefix}?<redacted>"),
+            None => self.url.clone(),
+        };
+        f.debug_struct("WtProxyOpenFrame")
+            .field("url", &redacted_url)
+            .field("cert_hashes_len", &self.cert_hashes.len())
+            .field("had_cert_hashes", &self.had_cert_hashes)
+            .finish()
+    }
+}
+
+/// Parsed `WT_PROXY_OPENED` payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WtProxyOpened {
+    pub session_id: u32,
+    /// Upstream session's `max_datagram_size` when [`wt_proxy_cap::OPENED_MAX_DATAGRAM`]
+    /// was negotiated (8-byte payload); `None` for legacy 4-byte payloads.
+    pub max_datagram_size: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -581,11 +670,22 @@ pub fn parse_udp_close_payload(payload: &[u8]) -> Result<UdpClose> {
 }
 
 pub fn encode_wt_proxy_open_frame(url: &str) -> Bytes {
+    try_encode_wt_proxy_open_frame(url).expect("WT_PROXY_OPEN url length fits u16")
+}
+
+pub fn try_encode_wt_proxy_open_frame(url: &str) -> Result<Bytes> {
     encode_wt_proxy_open_with_hashes_frame(url, &[])
 }
 
-pub fn encode_wt_proxy_open_with_hashes_frame(url: &str, cert_hashes: &[[u8; 32]]) -> Bytes {
+pub fn encode_wt_proxy_open_with_hashes_frame(
+    url: &str,
+    cert_hashes: &[[u8; 32]],
+) -> Result<Bytes> {
     let bytes = url.as_bytes();
+    let url_len = u16::try_from(bytes.len()).map_err(|_| WireError::WtProxyOpenUrlTooLong)?;
+    if cert_hashes.len() > MAX_WT_PROXY_CERT_HASHES {
+        return Err(WireError::WtProxyOpenTooManyCertHashes(cert_hashes.len()));
+    }
     let hash_tail = if cert_hashes.is_empty() {
         0
     } else {
@@ -597,16 +697,16 @@ pub fn encode_wt_proxy_open_with_hashes_frame(url: &str, cert_hashes: &[[u8; 32]
         frame_type::WT_PROXY_OPEN,
         2 + bytes.len() + hash_tail,
     );
-    out.put_u16_le(bytes.len() as u16);
+    out.put_u16_le(url_len);
     out.extend_from_slice(bytes);
     if !cert_hashes.is_empty() {
-        out.put_u8(u8::try_from(cert_hashes.len()).expect("cert_hashes count fits u8"));
+        out.put_u8(cert_hashes.len() as u8);
         for hash in cert_hashes {
             out.put_u8(32);
             out.extend_from_slice(hash);
         }
     }
-    out.freeze()
+    Ok(out.freeze())
 }
 
 pub fn parse_wt_proxy_open_payload(payload: &[u8]) -> Result<WtProxyOpenFrame> {
@@ -625,11 +725,13 @@ pub fn parse_wt_proxy_open_payload(payload: &[u8]) -> Result<WtProxyOpenFrame> {
         .map_err(|_| WireError::WtProxyOpenUrlNotUtf8)?;
 
     let mut cert_hashes = Vec::new();
+    let mut had_cert_hashes = false;
     if payload.len() > end {
         let hash_count = payload[end] as usize;
         if hash_count > MAX_WT_PROXY_CERT_HASHES {
-            return Err(WireError::WtProxyOpenTooManyCertHashes(hash_count as u8));
+            return Err(WireError::WtProxyOpenTooManyCertHashes(hash_count));
         }
+        had_cert_hashes = hash_count > 0;
         let mut offset = end + 1;
         cert_hashes.reserve(hash_count);
         for _ in 0..hash_count {
@@ -638,23 +740,29 @@ pub fn parse_wt_proxy_open_payload(payload: &[u8]) -> Result<WtProxyOpenFrame> {
             }
             let hash_len = payload[offset] as usize;
             offset += 1;
-            if hash_len != 32 {
-                return Err(WireError::WtProxyOpenInvalidCertHashLen(hash_len as u8));
-            }
             let hash_end = offset
-                .checked_add(32)
+                .checked_add(hash_len)
                 .ok_or(WireError::WtProxyOpenCertHashTooShort)?;
             if hash_end > payload.len() {
                 return Err(WireError::WtProxyOpenCertHashTooShort);
             }
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(&payload[offset..hash_end]);
-            cert_hashes.push(hash);
+            if hash_len == 32 {
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&payload[offset..hash_end]);
+                cert_hashes.push(hash);
+            }
             offset = hash_end;
+        }
+        if offset != payload.len() {
+            return Err(WireError::WtProxyOpenTrailingBytes);
         }
     }
 
-    Ok(WtProxyOpenFrame { url, cert_hashes })
+    Ok(WtProxyOpenFrame {
+        url,
+        cert_hashes,
+        had_cert_hashes,
+    })
 }
 
 pub fn encode_wt_proxy_opened_frame(session_id: u32) -> Bytes {
@@ -664,13 +772,37 @@ pub fn encode_wt_proxy_opened_frame(session_id: u32) -> Bytes {
     out.freeze()
 }
 
+pub fn encode_wt_proxy_opened_with_max_datagram_frame(
+    session_id: u32,
+    max_datagram_size: u32,
+) -> Bytes {
+    let mut out = BytesMut::with_capacity(13);
+    put_frame_header(&mut out, frame_type::WT_PROXY_OPENED, 8);
+    out.put_u32_le(session_id);
+    out.put_u32_le(max_datagram_size);
+    out.freeze()
+}
+
 pub fn parse_wt_proxy_opened_payload(payload: &[u8]) -> Result<u32> {
+    parse_wt_proxy_opened_ext_payload(payload).map(|opened| opened.session_id)
+}
+
+pub fn parse_wt_proxy_opened_ext_payload(payload: &[u8]) -> Result<WtProxyOpened> {
     if payload.len() < 4 {
         return Err(WireError::WtProxyOpenedTooShort);
     }
-    Ok(u32::from_le_bytes([
-        payload[0], payload[1], payload[2], payload[3],
-    ]))
+    let session_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let max_datagram_size = if payload.len() >= 8 {
+        Some(u32::from_le_bytes([
+            payload[4], payload[5], payload[6], payload[7],
+        ]))
+    } else {
+        None
+    };
+    Ok(WtProxyOpened {
+        session_id,
+        max_datagram_size,
+    })
 }
 
 pub fn encode_wt_proxy_close_frame(session_id: u32, code: u32, reason: &str) -> Bytes {
@@ -971,6 +1103,7 @@ mod tests {
         let open = parse_wt_proxy_open_payload(&parsed.payload).unwrap();
         assert_eq!(open.url, "https://upstream.example/wisp-wt");
         assert!(open.cert_hashes.is_empty());
+        assert!(!open.had_cert_hashes);
         // Legacy compact encoding carries no trailing hash count byte.
         assert_eq!(
             parsed.payload.len(),
@@ -981,13 +1114,19 @@ mod tests {
     #[test]
     fn wt_proxy_open_with_hashes_roundtrip() {
         let hashes = [[0x11u8; 32], [0x22u8; 32]];
-        let url = "https://pod-1.qdmux.roblox.com/connect?ticket=abc";
-        let f = encode_wt_proxy_open_with_hashes_frame(url, &hashes);
+        let url = "https://pod-1.upstream.example/connect?ticket=abc";
+        let f = encode_wt_proxy_open_with_hashes_frame(url, &hashes).unwrap();
         let parsed = decode_frame_body(&f[4..]).unwrap();
         assert_eq!(parsed.frame_type, frame_type::WT_PROXY_OPEN);
         let open = parse_wt_proxy_open_payload(&parsed.payload).unwrap();
         assert_eq!(open.url, url);
         assert_eq!(open.cert_hashes, hashes);
+        assert!(open.had_cert_hashes);
+
+        // Debug redacts query string.
+        let debug = format!("{open:?}");
+        assert!(debug.contains("https://pod-1.upstream.example/connect?<redacted>"));
+        assert!(!debug.contains("ticket=abc"));
 
         // Explicit zero trailing hash count parses as empty hashes.
         let mut zero_hashes = BytesMut::new();
@@ -997,20 +1136,49 @@ mod tests {
         let open_zero = parse_wt_proxy_open_payload(&zero_hashes).unwrap();
         assert_eq!(open_zero.url, url);
         assert!(open_zero.cert_hashes.is_empty());
+        assert!(!open_zero.had_cert_hashes);
 
         // Maximum allowed hash count (16) succeeds.
         let max_hashes: Vec<[u8; 32]> = (0..MAX_WT_PROXY_CERT_HASHES as u8)
             .map(|i| [i; 32])
             .collect();
-        let f_max = encode_wt_proxy_open_with_hashes_frame(url, &max_hashes);
+        let f_max = encode_wt_proxy_open_with_hashes_frame(url, &max_hashes).unwrap();
         let parsed_max = decode_frame_body(&f_max[4..]).unwrap();
         let open_max = parse_wt_proxy_open_payload(&parsed_max.payload).unwrap();
         assert_eq!(open_max.cert_hashes, max_hashes);
+        assert!(open_max.had_cert_hashes);
     }
 
     #[test]
-    fn wt_proxy_open_rejects_malformed_hashes() {
-        let url = b"https://example.com";
+    fn wt_proxy_open_skips_unknown_hash_lengths_and_tracks_presence() {
+        let url = b"https://upstream.example/connect";
+        let mut mixed = BytesMut::new();
+        mixed.put_u16_le(url.len() as u16);
+        mixed.extend_from_slice(url);
+        mixed.put_u8(2);
+        mixed.put_u8(48); // SHA-384 (unknown)
+        mixed.extend_from_slice(&[0xaa; 48]);
+        mixed.put_u8(32); // SHA-256
+        mixed.extend_from_slice(&[0xbb; 32]);
+        let parsed = parse_wt_proxy_open_payload(&mixed).unwrap();
+        assert!(parsed.had_cert_hashes);
+        assert_eq!(parsed.cert_hashes, vec![[0xbb; 32]]);
+
+        // Only unknown hash algorithms -> had_cert_hashes = true, cert_hashes empty (fail-closed).
+        let mut only_unknown = BytesMut::new();
+        only_unknown.put_u16_le(url.len() as u16);
+        only_unknown.extend_from_slice(url);
+        only_unknown.put_u8(1);
+        only_unknown.put_u8(48);
+        only_unknown.extend_from_slice(&[0xaa; 48]);
+        let parsed_unknown = parse_wt_proxy_open_payload(&only_unknown).unwrap();
+        assert!(parsed_unknown.had_cert_hashes);
+        assert!(parsed_unknown.cert_hashes.is_empty());
+    }
+
+    #[test]
+    fn wt_proxy_open_rejects_malformed_hashes_and_trailing_bytes() {
+        let url = b"https://upstream.example";
         let mut base = BytesMut::new();
         base.put_u16_le(url.len() as u16);
         base.extend_from_slice(url);
@@ -1031,16 +1199,6 @@ mod tests {
             Err(WireError::WtProxyOpenCertHashTooShort)
         ));
 
-        // Non-32 hash length rejected
-        let mut bad_len = base.clone();
-        bad_len.put_u8(1);
-        bad_len.put_u8(20);
-        bad_len.extend_from_slice(&[0u8; 20]);
-        assert!(matches!(
-            parse_wt_proxy_open_payload(&bad_len),
-            Err(WireError::WtProxyOpenInvalidCertHashLen(20))
-        ));
-
         // Truncated 32-byte hash rejected
         let mut truncated = base.clone();
         truncated.put_u8(1);
@@ -1049,6 +1207,61 @@ mod tests {
         assert!(matches!(
             parse_wt_proxy_open_payload(&truncated),
             Err(WireError::WtProxyOpenCertHashTooShort)
+        ));
+
+        // Truncated unknown-length hash rejected
+        let mut truncated_unknown = base.clone();
+        truncated_unknown.put_u8(1);
+        truncated_unknown.put_u8(48);
+        truncated_unknown.extend_from_slice(&[0xaa; 20]);
+        assert!(matches!(
+            parse_wt_proxy_open_payload(&truncated_unknown),
+            Err(WireError::WtProxyOpenCertHashTooShort)
+        ));
+
+        // Extra trailing bytes after hash list rejected
+        let mut trailing = base.clone();
+        trailing.put_u8(1);
+        trailing.put_u8(32);
+        trailing.extend_from_slice(&[0xaa; 32]);
+        trailing.put_u8(0x99);
+        assert!(matches!(
+            parse_wt_proxy_open_payload(&trailing),
+            Err(WireError::WtProxyOpenTrailingBytes)
+        ));
+
+        // Extra trailing bytes after explicit zero hash count rejected
+        let mut trailing_zero = base.clone();
+        trailing_zero.put_u8(0);
+        trailing_zero.put_u8(0x01);
+        assert!(matches!(
+            parse_wt_proxy_open_payload(&trailing_zero),
+            Err(WireError::WtProxyOpenTrailingBytes)
+        ));
+    }
+
+    #[test]
+    fn wt_proxy_open_encoder_validates_limits_without_panicking() {
+        let oversized_url = format!("https://upstream.example/{}", "a".repeat(u16::MAX as usize));
+        assert!(matches!(
+            encode_wt_proxy_open_with_hashes_frame(&oversized_url, &[]),
+            Err(WireError::WtProxyOpenUrlTooLong)
+        ));
+        assert!(matches!(
+            try_encode_wt_proxy_open_frame(&oversized_url),
+            Err(WireError::WtProxyOpenUrlTooLong)
+        ));
+
+        let too_many_hashes = vec![[0u8; 32]; MAX_WT_PROXY_CERT_HASHES + 1];
+        assert!(matches!(
+            encode_wt_proxy_open_with_hashes_frame("https://upstream.example/", &too_many_hashes),
+            Err(WireError::WtProxyOpenTooManyCertHashes(17))
+        ));
+
+        let way_too_many = vec![[0u8; 32]; 300];
+        assert!(matches!(
+            encode_wt_proxy_open_with_hashes_frame("https://upstream.example/", &way_too_many),
+            Err(WireError::WtProxyOpenTooManyCertHashes(300))
         ));
     }
 
@@ -1065,11 +1278,46 @@ mod tests {
     }
 
     #[test]
+    fn wt_proxy_caps_roundtrip() {
+        let caps = wt_proxy_cap::CERT_HASHES
+            | wt_proxy_cap::UNI_STREAMS
+            | wt_proxy_cap::OPENED_MAX_DATAGRAM;
+        let encoded = encode_wt_proxy_caps(caps);
+        assert_eq!(encoded.len(), 4);
+        assert_eq!(parse_wt_proxy_caps(&encoded), caps);
+        assert_eq!(parse_wt_proxy_caps(&[]), 0);
+        assert_eq!(parse_wt_proxy_caps(&[1, 2, 3]), 0);
+    }
+
+    #[test]
     fn wt_proxy_opened_roundtrip() {
         let f = encode_wt_proxy_opened_frame(0xcafe_d00d);
         let parsed = decode_frame_body(&f[4..]).unwrap();
         let id = parse_wt_proxy_opened_payload(&parsed.payload).unwrap();
         assert_eq!(id, 0xcafe_d00d);
+        let ext = parse_wt_proxy_opened_ext_payload(&parsed.payload).unwrap();
+        assert_eq!(
+            ext,
+            WtProxyOpened {
+                session_id: 0xcafe_d00d,
+                max_datagram_size: None,
+            }
+        );
+
+        let f_ext = encode_wt_proxy_opened_with_max_datagram_frame(0xcafe_d00d, 1184);
+        let parsed_ext = decode_frame_body(&f_ext[4..]).unwrap();
+        assert_eq!(parsed_ext.payload.len(), 8);
+        assert_eq!(
+            parse_wt_proxy_opened_payload(&parsed_ext.payload).unwrap(),
+            0xcafe_d00d
+        );
+        assert_eq!(
+            parse_wt_proxy_opened_ext_payload(&parsed_ext.payload).unwrap(),
+            WtProxyOpened {
+                session_id: 0xcafe_d00d,
+                max_datagram_size: Some(1184),
+            }
+        );
     }
 
     #[test]

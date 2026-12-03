@@ -23,6 +23,10 @@ pub struct SessionContext {
     /// What IP_TUNNEL was negotiated with: set exactly when 0xF3 is in
     /// `negotiated`, after the magic and version check.
     pub ip_tunnel: Option<wisp_ip::Negotiated>,
+    /// Negotiated capability bitmask for `WEBTRANSPORT_PROXY` (0x02), computed
+    /// as `server_caps & client_caps` during INFO negotiation (0 when not
+    /// negotiated or when either peer advertised an empty legacy payload).
+    pub wt_proxy_caps: u32,
     /// Who the session authenticated as (a digest of its token), to bind
     /// tunnel resume tokens to.
     pub principal: Option<String>,
@@ -38,6 +42,7 @@ impl SessionContext {
             conn_dos: Arc::new(ConnectionDosGuard::new()),
             negotiated: HashSet::new(),
             ip_tunnel: None,
+            wt_proxy_caps: 0,
             principal: None,
         }
     }

@@ -467,6 +467,9 @@ pub struct WispWtServerOptions {
     pub key_path: Option<String>,
     pub max_datagram_bytes: u32,
     pub webtransport_proxy_enabled: bool,
+    /// Whether clients may pin self-signed/ephemeral upstream WebTransport
+    /// certificates via `serverCertificateHashes` in `WT_PROXY_OPEN`.
+    pub webtransport_proxy_allow_cert_hashes: bool,
     pub max_proxy_sessions_per_connection: u32,
     pub max_proxy_substreams_per_session: u32,
     pub websocket: WispWebSocketOptions,
@@ -489,6 +492,7 @@ impl Default for WispWtServerOptions {
             key_path: None,
             max_datagram_bytes: 65_535,
             webtransport_proxy_enabled: false,
+            webtransport_proxy_allow_cert_hashes: false,
             max_proxy_sessions_per_connection: 4,
             max_proxy_substreams_per_session: 64,
             websocket: WispWebSocketOptions::default(),

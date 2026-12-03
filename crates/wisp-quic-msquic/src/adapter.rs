@@ -110,6 +110,87 @@ pub(crate) struct StreamChans {
     pub recv_tx: mpsc::Sender<RecvItem>,
     pub fin_state: Arc<FinState>,
     pub sends: Arc<InFlightSends>,
+    pub send_aborted: Arc<SendAbortState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SendAbortOutcome {
+    Pending,
+    Aborted(u64),
+    Closed,
+}
+
+pub(crate) struct SendAbortState {
+    outcome: Mutex<SendAbortOutcome>,
+    notify: Notify,
+}
+
+impl SendAbortState {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(SendAbortOutcome::Pending),
+            notify: Notify::new(),
+        }
+    }
+
+    fn set_aborted(&self, error_code: u64) {
+        let mut guard = self.outcome.lock();
+        if matches!(*guard, SendAbortOutcome::Pending) {
+            *guard = SendAbortOutcome::Aborted(error_code);
+            drop(guard);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn mark_closed(&self) {
+        let mut guard = self.outcome.lock();
+        if matches!(*guard, SendAbortOutcome::Pending) {
+            *guard = SendAbortOutcome::Closed;
+            drop(guard);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn aborted_code(&self) -> Option<u64> {
+        match *self.outcome.lock() {
+            SendAbortOutcome::Aborted(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    async fn wait(&self) -> Option<u64> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match *self.outcome.lock() {
+                SendAbortOutcome::Aborted(code) => return Some(code),
+                SendAbortOutcome::Closed => return None,
+                SendAbortOutcome::Pending => {}
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Watches peer `STOP_SENDING` (`PeerReceiveAborted`) events on streams of an
+/// [`MsQuicConnection`].
+#[derive(Clone)]
+pub struct StreamAbortWatcher {
+    state: Arc<ConnectionState>,
+}
+
+impl StreamAbortWatcher {
+    /// Resolves with `Some(error_code)` when the peer sends `STOP_SENDING` on
+    /// `stream_id`, or `None` if the stream or connection closes without one.
+    pub async fn wait_peer_receive_aborted(&self, stream_id: u64) -> Option<u64> {
+        let send_aborted = self
+            .state
+            .streams
+            .get(&stream_id)
+            .map(|entry| entry.value().send_aborted.clone())?;
+        send_aborted.wait().await
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -124,6 +205,7 @@ pub(crate) struct NewStreamEvent {
     pub recv_rx: mpsc::Receiver<RecvItem>,
     pub sends: Arc<InFlightSends>,
     pub fin_state: Arc<FinState>,
+    pub send_aborted: Arc<SendAbortState>,
     pub closed: Arc<RwLock<Option<ConnectionErrorIncoming>>>,
 }
 
@@ -347,6 +429,7 @@ impl ConnectionState {
             });
             chans.sends.wake();
             chans.fin_state.mark_complete();
+            chans.send_aborted.mark_closed();
         }
         self.datagram_cancel.cancel();
         self.connected_notify.notify_one();
@@ -473,6 +556,14 @@ impl MsQuicConnection {
     /// peer has proven its address and finished TLS.
     pub async fn connected(&self) -> Result<(), AdapterError> {
         wait_for_connected(&self.state).await
+    }
+
+    /// Returns a cloneable watcher for peer `STOP_SENDING` events on streams of
+    /// this connection.
+    pub fn stream_abort_watcher(&self) -> StreamAbortWatcher {
+        StreamAbortWatcher {
+            state: self.state.clone(),
+        }
     }
 }
 
@@ -675,6 +766,7 @@ fn new_stream_parts() -> StreamParts {
         recv_tx,
         fin_state: Arc::new(FinState::new()),
         sends: sends.clone(),
+        send_aborted: Arc::new(SendAbortState::new()),
     });
     let binding = Arc::new(StreamBinding {
         id: OnceLock::new(),
@@ -720,6 +812,7 @@ fn start_stream(
         recv_rx,
     } = parts;
     let fin_state = chans.fin_state.clone();
+    let send_aborted = chans.send_aborted.clone();
     let sends = binding.sends.clone();
     let _ = binding.id.set(stream_id);
     state.streams.insert(stream_id, chans);
@@ -730,6 +823,7 @@ fn start_stream(
         recv_rx,
         sends,
         fin_state,
+        send_aborted,
         closed: state.closed.clone(),
     }
 }
@@ -802,10 +896,16 @@ fn on_stream_event(
                 complete_len: None,
             });
         }
+        StreamEvent::PeerReceiveAborted { error_code } => {
+            chans.send_aborted.set_aborted(error_code);
+            chans.sends.wake();
+            chans.fin_state.mark_complete();
+        }
         StreamEvent::SendShutdownComplete { .. } => {
             chans.fin_state.mark_complete();
         }
         StreamEvent::ShutdownComplete { .. } => {
+            chans.send_aborted.mark_closed();
             if let Some(key) = binding.id.get() {
                 state.streams.remove(key);
             }
@@ -881,6 +981,7 @@ pub struct MsQuicSendStream {
     stream_id: StreamId,
     fin_sent: bool,
     fin_state: Arc<FinState>,
+    send_aborted: Arc<SendAbortState>,
     closed: Arc<RwLock<Option<ConnectionErrorIncoming>>>,
     #[cfg(test)]
     mock_tx: Option<tokio::sync::Mutex<mpsc::Sender<SendItem>>>,
@@ -897,6 +998,7 @@ impl MsQuicSendStream {
             stream_id,
             fin_sent: false,
             fin_state: evt.fin_state,
+            send_aborted: evt.send_aborted,
             closed: evt.closed,
             #[cfg(test)]
             mock_tx: None,
@@ -955,6 +1057,9 @@ impl MsQuicSendStream {
     }
 
     fn poll_slot(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+        if let Some(error_code) = self.send_aborted.aborted_code() {
+            return Poll::Ready(Err(StreamErrorIncoming::StreamTerminated { error_code }));
+        }
         if self.closed.read().is_some() {
             return Poll::Ready(Err(stream_unknown(AdapterError::Closed)));
         }
@@ -977,6 +1082,9 @@ impl MsQuicSendStream {
         }
         self.sends.register_waker(cx.waker());
         std::sync::atomic::fence(Ordering::SeqCst);
+        if let Some(error_code) = self.send_aborted.aborted_code() {
+            return Poll::Ready(Err(StreamErrorIncoming::StreamTerminated { error_code }));
+        }
         if self.closed.read().is_some() {
             return Poll::Ready(Err(stream_unknown(AdapterError::Closed)));
         }
@@ -1072,10 +1180,16 @@ impl H3SendStream<Bytes> for MsQuicSendStream {
             })?;
             self.fin_sent = true;
         }
+        if let Some(error_code) = self.send_aborted.aborted_code() {
+            return Poll::Ready(Err(StreamErrorIncoming::StreamTerminated { error_code }));
+        }
         if self.fin_state.complete.load(Ordering::Acquire) {
             return Poll::Ready(Ok(()));
         }
         self.fin_state.waker.register(cx.waker());
+        if let Some(error_code) = self.send_aborted.aborted_code() {
+            return Poll::Ready(Err(StreamErrorIncoming::StreamTerminated { error_code }));
+        }
         if self.fin_state.complete.load(Ordering::Acquire) {
             Poll::Ready(Ok(()))
         } else {
@@ -1288,6 +1402,7 @@ fn evt_to_bidi(evt: NewStreamEvent) -> Result<MsQuicBidiStream, AdapterError> {
             recv_rx: mpsc::channel(1).1,
             sends: evt.sends,
             fin_state: evt.fin_state,
+            send_aborted: evt.send_aborted,
             closed: evt.closed,
         },
         stream_id,
@@ -1670,6 +1785,7 @@ mod tests {
             stream_id: StreamId::try_from(0).unwrap(),
             fin_sent: false,
             fin_state: Arc::new(FinState::new()),
+            send_aborted: Arc::new(SendAbortState::new()),
             closed: Arc::new(RwLock::new(None)),
             mock_tx: Some(tokio::sync::Mutex::new(send_tx)),
             mock_cap: capacity,

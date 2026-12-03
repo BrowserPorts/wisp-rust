@@ -484,6 +484,7 @@ fn ws_disabled_by_default() {
     assert!(!o.websocket.enabled);
     assert!(!o.proxy_control_enabled);
     assert!(!o.webtransport_proxy_enabled);
+    assert!(!o.webtransport_proxy_allow_cert_hashes);
 }
 
 #[test]
@@ -494,12 +495,14 @@ fn parses_webtransport_proxy_limits() {
         cert_path = "/etc/wt.pem"
         key_path = "/etc/wt.key"
         webtransport_proxy_enabled = true
+        webtransport_proxy_allow_cert_hashes = true
         max_proxy_sessions_per_connection = 3
         max_proxy_substreams_per_session = 24
     "#;
     let cfg = parse_toml(raw, "test").expect("parse");
     let o = build_wisp_wt_options(&cfg);
     assert!(o.webtransport_proxy_enabled);
+    assert!(o.webtransport_proxy_allow_cert_hashes);
     assert_eq!(o.max_proxy_sessions_per_connection, 3);
     assert_eq!(o.max_proxy_substreams_per_session, 24);
     o.validate().expect("valid WT proxy settings");

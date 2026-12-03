@@ -41,6 +41,7 @@ pub trait ControlSink: Send {
     async fn on_udp_open(&mut self, frame: UdpOpenFrame);
     async fn on_udp_close(&mut self, frame: UdpClose);
     async fn on_wt_proxy_open(&mut self, frame: WtProxyOpenFrame);
+    async fn on_wt_proxy_open_error(&mut self, _reason: String) {}
     async fn on_wt_proxy_close(&mut self, frame: WtProxyClose);
     async fn on_tunnel_open(&mut self, frame: TunnelFrame);
     async fn on_tunnel_close(&mut self, frame: TunnelClose);
@@ -127,7 +128,7 @@ impl<'a> SessionDispatch<'a> {
                 }
                 frame_type::WT_PROXY_OPEN => match parse_wt_proxy_open_payload(&parsed.payload) {
                     Ok(frame) => sink.on_wt_proxy_open(frame).await,
-                    Err(e) => return ControlOutcome::Error(e.to_string()),
+                    Err(e) => sink.on_wt_proxy_open_error(e.to_string()).await,
                 },
                 frame_type::WT_PROXY_CLOSE if !self.ctx.has::<WebTransportProxy>() => {
                     return ControlOutcome::Error(
@@ -202,6 +203,7 @@ mod tests {
         udp_opens: Vec<UdpOpenFrame>,
         udp_closes: Vec<UdpClose>,
         wt_opens: Vec<WtProxyOpenFrame>,
+        wt_open_errors: Vec<String>,
         wt_closes: Vec<WtProxyClose>,
         tunnel_opens: Vec<TunnelFrame>,
         tunnel_closes: Vec<TunnelClose>,
@@ -220,6 +222,9 @@ mod tests {
         }
         async fn on_wt_proxy_open(&mut self, frame: WtProxyOpenFrame) {
             self.wt_opens.push(frame);
+        }
+        async fn on_wt_proxy_open_error(&mut self, reason: String) {
+            self.wt_open_errors.push(reason);
         }
         async fn on_wt_proxy_close(&mut self, frame: WtProxyClose) {
             self.wt_closes.push(frame);
@@ -445,10 +450,13 @@ mod tests {
             "https://upstream.example/wisp-wt/token",
         )))
         .unwrap();
-        tx.send(body(&encode_wt_proxy_open_with_hashes_frame(
-            "https://pod-1.qdmux.roblox.com/connect?ticket=abc",
-            &[hash],
-        )))
+        tx.send(body(
+            &encode_wt_proxy_open_with_hashes_frame(
+                "https://pod-1.upstream.example/connect?ticket=abc",
+                &[hash],
+            )
+            .unwrap(),
+        ))
         .unwrap();
         tx.send(body(&wisp_wire::encode_wt_proxy_close_frame(9, 4, "bye")))
             .unwrap();
@@ -465,14 +473,45 @@ mod tests {
                 WtProxyOpenFrame {
                     url: "https://upstream.example/wisp-wt/token".to_owned(),
                     cert_hashes: vec![],
+                    had_cert_hashes: false,
                 },
                 WtProxyOpenFrame {
-                    url: "https://pod-1.qdmux.roblox.com/connect?ticket=abc".to_owned(),
+                    url: "https://pod-1.upstream.example/connect?ticket=abc".to_owned(),
                     cert_hashes: vec![hash],
+                    had_cert_hashes: true,
                 },
             ]
         );
+        assert!(rec.wt_open_errors.is_empty());
         assert_eq!(rec.wt_closes.len(), 1);
         assert_eq!(rec.wt_closes[0].session_id, 9);
+    }
+
+    #[tokio::test]
+    async fn malformed_wt_proxy_open_does_not_terminate_session() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        // Truncated URL followed by a valid open and normal CLOSE.
+        tx.send(body(&encode_frame(
+            frame_type::WT_PROXY_OPEN,
+            &[10, 0, b'h', b'i'],
+        )))
+        .unwrap();
+        tx.send(body(&encode_wt_proxy_open_frame(
+            "https://upstream.example/ok",
+        )))
+        .unwrap();
+        tx.send(body(&encode_close_frame(0x02))).unwrap();
+        let mut io = ChanIo { rx };
+        let mut rec = Recorder::default();
+        let mut ctx = make_ctx();
+        ctx.negotiated.insert(WebTransportProxy::ID);
+        let outcome = SessionDispatch::new(&ctx).run(&mut io, &mut rec).await;
+        assert!(matches!(
+            outcome,
+            ControlOutcome::PeerClose { reason: 0x02 }
+        ));
+        assert_eq!(rec.wt_open_errors.len(), 1);
+        assert_eq!(rec.wt_opens.len(), 1);
+        assert_eq!(rec.wt_opens[0].url, "https://upstream.example/ok");
     }
 }

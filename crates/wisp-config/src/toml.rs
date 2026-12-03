@@ -178,6 +178,7 @@ pub struct WispWtToml {
     pub key_path: Option<String>,
     pub max_datagram_bytes: Option<u32>,
     pub webtransport_proxy_enabled: Option<bool>,
+    pub webtransport_proxy_allow_cert_hashes: Option<bool>,
     pub max_proxy_sessions_per_connection: Option<u32>,
     pub max_proxy_substreams_per_session: Option<u32>,
 }
@@ -476,6 +477,9 @@ pub fn build_wisp_wt_options(toml_cfg: &WispWtConfigToml) -> WispWtServerOptions
         }
         if let Some(v) = wt.webtransport_proxy_enabled {
             out.webtransport_proxy_enabled = v;
+        }
+        if let Some(v) = wt.webtransport_proxy_allow_cert_hashes {
+            out.webtransport_proxy_allow_cert_hashes = v;
         }
         if let Some(v) = wt.max_proxy_sessions_per_connection {
             out.max_proxy_sessions_per_connection = v;

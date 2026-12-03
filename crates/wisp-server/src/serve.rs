@@ -38,7 +38,7 @@ use wisp_config::{
 use wisp_dos::{ConnectionGuard, ConnectionLimiter, DatagramDecision, DosGuard};
 use wisp_iphash::IpHashBans;
 use wisp_proxy::{HostPolicy, TcpConnector};
-use wisp_quic_msquic::adapter::MsQuicConnection;
+use wisp_quic_msquic::adapter::{MsQuicConnection, StreamAbortWatcher};
 use wisp_quic_msquic::engine::{EngineConfig, EngineError, MsQuicEngine};
 use wisp_reports::{emit_report, ConnectionContext, ReportErrorType, ReportInput, Transport};
 use wisp_tun::{Binding, TunnelService};
@@ -606,6 +606,7 @@ async fn handle_connection(
 ) -> Result<(), HandlerError> {
     let handshake_timeout =
         Duration::from_millis(options.base.handshake_timeout_ms.unwrap_or(10_000).max(1));
+    let abort_watcher = ms_conn.stream_abort_watcher();
     let mut h3_conn: h3::server::Connection<MsQuicConnection, Bytes> = tokio::time::timeout(
         handshake_timeout,
         h3::server::builder()
@@ -731,6 +732,7 @@ async fn handle_connection(
         Some(admitted) => {
             serve_webtransport(
                 h3_conn,
+                abort_watcher,
                 admitted,
                 client_ip,
                 &options,
@@ -879,8 +881,10 @@ async fn admit_wt(
 
 /// Accept the admitted WebTransport session and run it to the end, then wait
 /// for any WS-over-H3 sessions that were already running on the connection.
+#[allow(clippy::too_many_arguments)]
 async fn serve_webtransport(
     mut h3_conn: h3::server::Connection<MsQuicConnection, Bytes>,
+    abort_watcher: StreamAbortWatcher,
     admitted: AdmittedWt,
     client_ip: String,
     options: &WispWtServerOptions,
@@ -920,9 +924,11 @@ async fn serve_webtransport(
 
     let result = session_loop(
         session.clone(),
+        abort_watcher,
         &mut ctx,
         SessionSettings {
             wt_proxy_enabled: options.webtransport_proxy_enabled,
+            wt_proxy_allow_cert_hashes: options.webtransport_proxy_allow_cert_hashes,
             max_proxy_sessions: options.max_proxy_sessions_per_connection,
             max_proxy_substreams: options.max_proxy_substreams_per_session,
             max_datagram_bytes: options.max_datagram_bytes,
@@ -943,6 +949,7 @@ async fn serve_webtransport(
 /// Per-session settings taken from `[wisp_wt]` and the token's policy.
 struct SessionSettings {
     wt_proxy_enabled: bool,
+    wt_proxy_allow_cert_hashes: bool,
     max_proxy_sessions: u32,
     max_proxy_substreams: u32,
     max_datagram_bytes: u32,
@@ -952,6 +959,7 @@ struct SessionSettings {
 
 async fn session_loop(
     session: Arc<WebTransportSession<MsQuicConnection, Bytes>>,
+    abort_watcher: StreamAbortWatcher,
     ctx: &mut SessionContext,
     settings: SessionSettings,
     proxy_template: Option<Arc<ProxyControllerTemplate>>,
@@ -959,6 +967,7 @@ async fn session_loop(
 ) -> Result<(), HandlerError> {
     let SessionSettings {
         wt_proxy_enabled,
+        wt_proxy_allow_cert_hashes,
         max_proxy_sessions,
         max_proxy_substreams,
         max_datagram_bytes,
@@ -989,7 +998,12 @@ async fn session_loop(
         wisp_wire::ExtensionRegistry::new()
     };
     if wt_proxy_enabled {
-        registry.register::<WebTransportProxy>();
+        let mut caps =
+            wisp_wire::wt_proxy_cap::UNI_STREAMS | wisp_wire::wt_proxy_cap::OPENED_MAX_DATAGRAM;
+        if wt_proxy_allow_cert_hashes {
+            caps |= wisp_wire::wt_proxy_cap::CERT_HASHES;
+        }
+        registry.register_raw(WebTransportProxy::ID, wisp_wire::encode_wt_proxy_caps(caps));
     }
     // The egress plugin routes this session's streams whether or not the
     // client may steer it; proxy control only decides the latter.
@@ -1114,6 +1128,7 @@ async fn session_loop(
         Some(Arc::new(
             WtProxyRegistry::new(
                 &ctx.options,
+                wt_proxy_allow_cert_hashes,
                 max_proxy_sessions,
                 max_proxy_substreams,
                 flow_shutdown.child_token(),
@@ -1190,6 +1205,8 @@ async fn session_loop(
         limits: session_limits,
         flow_shutdown: flow_shutdown.clone(),
         wt_proxies: wt_proxies.clone(),
+        wt_proxy_caps: ctx.wt_proxy_caps,
+        abort_watcher,
         downstream_session: session.clone(),
         proxy_controller: proxy_controller.clone(),
         proxy_control_negotiated: ctx.has::<ProxyControl>(),
@@ -1457,6 +1474,8 @@ struct BridgeSink {
     limits: SessionLimits,
     flow_shutdown: CancellationToken,
     wt_proxies: Option<Arc<WtProxyRegistry>>,
+    wt_proxy_caps: u32,
+    abort_watcher: StreamAbortWatcher,
     downstream_session: Arc<WebTransportSession<MsQuicConnection, Bytes>>,
     proxy_controller: Option<Arc<ProxyController>>,
     proxy_control_negotiated: bool,
@@ -1625,6 +1644,8 @@ impl ControlSink for BridgeSink {
             return;
         };
         let downstream = self.downstream_session.clone();
+        let abort_watcher = self.abort_watcher.clone();
+        let wt_proxy_caps = self.wt_proxy_caps;
         let datagram_tx = self.datagram_tx.clone();
         let limits = self.limits.clone();
         let session_cancel = self.flow_shutdown.clone();
@@ -1632,7 +1653,7 @@ impl ControlSink for BridgeSink {
         self.tasks.spawn(async move {
             let opened = tokio::select! {
                 _ = session_cancel.cancelled() => return,
-                result = registry.open(&frame.url, &frame.cert_hashes) => result,
+                result = registry.open(&frame.url, &frame.cert_hashes, frame.had_cert_hashes) => result,
             };
             match opened {
                 Ok(upstream) => {
@@ -1641,15 +1662,27 @@ impl ControlSink for BridgeSink {
                         host = ?upstream.session.request().url.host_str().unwrap_or("unknown"),
                         "wisp: upstream WebTransport session opened"
                     );
-                    send_wt_uni_reply(
-                        downstream.clone(),
-                        wisp_wire::encode_wt_proxy_opened_frame(upstream.id),
-                    )
-                    .await;
+                    let opened_frame =
+                        if (wt_proxy_caps & wisp_wire::wt_proxy_cap::OPENED_MAX_DATAGRAM) != 0 {
+                            let max_dgram = upstream
+                                .session
+                                .max_datagram_size()
+                                .min(u32::MAX as usize)
+                                as u32;
+                            wisp_wire::encode_wt_proxy_opened_with_max_datagram_frame(
+                                upstream.id,
+                                max_dgram,
+                            )
+                        } else {
+                            wisp_wire::encode_wt_proxy_opened_frame(upstream.id)
+                        };
+                    send_wt_uni_reply(downstream.clone(), opened_frame).await;
                     pump_upstream_session(
                         registry,
                         upstream,
                         downstream,
+                        abort_watcher,
+                        wt_proxy_caps,
                         datagram_tx,
                         limits,
                         pump_tasks,
@@ -1668,6 +1701,17 @@ impl ControlSink for BridgeSink {
                     .await;
                 }
             }
+        });
+    }
+    async fn on_wt_proxy_open_error(&mut self, reason: String) {
+        debug!(error = %reason, "wisp: malformed WT_PROXY_OPEN frame");
+        let downstream = self.downstream_session.clone();
+        self.tasks.spawn(async move {
+            send_wt_uni_reply(
+                downstream,
+                wisp_wire::encode_wt_proxy_close_frame(0, 0x03, "invalid WT_PROXY_OPEN frame"),
+            )
+            .await;
         });
     }
     async fn on_wt_proxy_close(&mut self, frame: WtProxyClose) {
