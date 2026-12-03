@@ -132,6 +132,107 @@ pub(crate) fn clamp_close_reason(reason: &str) -> String {
     reason[..end].to_owned()
 }
 
+async fn pump_wt_recv_to_io<W: AsyncWrite + Unpin>(
+    recv: &mut WtBidiRecv,
+    io_write: &mut W,
+    activity: &Activity,
+    limits: &SessionLimits,
+    label: &'static str,
+) -> Result<(), BridgeError> {
+    let mut batch: Vec<Bytes> = Vec::with_capacity(WT_COALESCE_MAX_CHUNKS);
+    loop {
+        let chunk = std::future::poll_fn(|cx| recv.poll_data(cx))
+            .await
+            .map_err(|e| BridgeError::Io(format!("{label} WT recv: {e:?}")))?;
+        // Coalesce chunks already buffered inside msquic before doing an
+        // upstream write syscall.
+        let mut next = Ok(chunk);
+        let mut batch_bytes = 0;
+        let end = loop {
+            match next {
+                Ok(Some(mut b)) if b.has_remaining() => {
+                    if !limits.tcp_bytes_allowed(b.remaining() as u64) {
+                        break Some(Err(BridgeError::Io(
+                            "client->upstream byte rate exceeded".into(),
+                        )));
+                    }
+                    batch_bytes += b.remaining();
+                    batch.push(b.copy_to_bytes(b.remaining()));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break Some(Ok(())),
+                Err(e) => break Some(Err(BridgeError::Io(format!("{label} WT recv: {e:?}")))),
+            }
+            if batch.len() >= WT_COALESCE_MAX_CHUNKS || batch_bytes >= WT_COALESCE_MAX_BYTES {
+                break None;
+            }
+            let polled = {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                recv.poll_data(&mut cx)
+            };
+            next = match polled {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => break None,
+            };
+        };
+        if !batch.is_empty() {
+            activity.touch();
+            write_all_chunks(io_write, &mut batch)
+                .await
+                .map_err(|e| BridgeError::Io(format!("{label} write: {e}")))?;
+            batch.clear();
+        }
+        match end {
+            None => {}
+            Some(Ok(())) => {
+                let _ = io_write.shutdown().await;
+                return Ok(());
+            }
+            Some(Err(e)) => return Err(e),
+        }
+    }
+}
+
+async fn pump_io_to_wt_send<R: AsyncRead + Unpin>(
+    io_read: &mut R,
+    send: &mut WtBidiSend,
+    activity: &Activity,
+    limits: &SessionLimits,
+    label: &'static str,
+) -> Result<(), BridgeError> {
+    let mut buf = BytesMut::with_capacity(IO_READ_CHUNK_BYTES);
+    loop {
+        if buf.capacity() < IO_READ_MIN_SPARE {
+            buf.reserve(IO_READ_CHUNK_BYTES);
+        }
+        let n = io_read
+            .read_buf(&mut buf)
+            .await
+            .map_err(|e| BridgeError::Io(format!("{label} read: {e}")))?;
+        if n == 0 {
+            std::future::poll_fn(|cx| send.poll_finish(cx))
+                .await
+                .map_err(|e| BridgeError::Io(format!("{label} WT finish: {e:?}")))?;
+            return Ok(());
+        }
+        activity.touch();
+        if !limits.tcp_bytes_allowed(n as u64) {
+            return Err(BridgeError::Io(
+                "upstream->client byte rate exceeded".into(),
+            ));
+        }
+        let mut chunk = buf.split().freeze();
+        while chunk.has_remaining() {
+            let wrote = std::future::poll_fn(|cx| send.poll_send(cx, &mut chunk))
+                .await
+                .map_err(|e| BridgeError::Io(format!("{label} WT send: {e:?}")))?;
+            if wrote == 0 {
+                return Err(BridgeError::Io(format!("{label} WT send returned 0")));
+            }
+        }
+    }
+}
+
 /// Pumps data in both directions between a downstream WebTransport bidi stream
 /// and an async `Read`/`Write` upstream (either TCP or an upstream WT stream).
 async fn pump_wt_duplex_to_io<R, W>(
@@ -148,98 +249,8 @@ where
     W: AsyncWrite + Unpin,
 {
     let activity = Activity::new();
-    let up_activity = activity.clone();
-    let up_limits = limits.clone();
-    let wt_to_io = async move {
-        let mut batch: Vec<Bytes> = Vec::with_capacity(WT_COALESCE_MAX_CHUNKS);
-        loop {
-            let chunk = std::future::poll_fn(|cx| recv.poll_data(cx))
-                .await
-                .map_err(|e| BridgeError::Io(format!("{label} WT recv: {e:?}")))?;
-            // Coalesce chunks already buffered inside msquic before doing an
-            // upstream write syscall.
-            let mut next = Ok(chunk);
-            let mut batch_bytes = 0;
-            let end = loop {
-                match next {
-                    Ok(Some(mut b)) if b.has_remaining() => {
-                        if !up_limits.tcp_bytes_allowed(b.remaining() as u64) {
-                            break Some(Err(BridgeError::Io(
-                                "client->upstream byte rate exceeded".into(),
-                            )));
-                        }
-                        batch_bytes += b.remaining();
-                        batch.push(b.copy_to_bytes(b.remaining()));
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break Some(Ok(())),
-                    Err(e) => break Some(Err(BridgeError::Io(format!("{label} WT recv: {e:?}")))),
-                }
-                if batch.len() >= WT_COALESCE_MAX_CHUNKS || batch_bytes >= WT_COALESCE_MAX_BYTES {
-                    break None;
-                }
-                let polled = {
-                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-                    recv.poll_data(&mut cx)
-                };
-                next = match polled {
-                    std::task::Poll::Ready(result) => result,
-                    std::task::Poll::Pending => break None,
-                };
-            };
-            if !batch.is_empty() {
-                up_activity.touch();
-                write_all_chunks(&mut io_write, &mut batch)
-                    .await
-                    .map_err(|e| BridgeError::Io(format!("{label} write: {e}")))?;
-                batch.clear();
-            }
-            match end {
-                None => {}
-                Some(Ok(())) => {
-                    let _ = io_write.shutdown().await;
-                    return Ok::<(), BridgeError>(());
-                }
-                Some(Err(e)) => return Err(e),
-            }
-        }
-    };
-
-    let down_activity = activity.clone();
-    let down_limits = limits;
-    let io_to_wt = async move {
-        let mut buf = BytesMut::with_capacity(IO_READ_CHUNK_BYTES);
-        loop {
-            if buf.capacity() < IO_READ_MIN_SPARE {
-                buf.reserve(IO_READ_CHUNK_BYTES);
-            }
-            let n = io_read
-                .read_buf(&mut buf)
-                .await
-                .map_err(|e| BridgeError::Io(format!("{label} read: {e}")))?;
-            if n == 0 {
-                std::future::poll_fn(|cx| send.poll_finish(cx))
-                    .await
-                    .map_err(|e| BridgeError::Io(format!("{label} WT finish: {e:?}")))?;
-                return Ok::<(), BridgeError>(());
-            }
-            down_activity.touch();
-            if !down_limits.tcp_bytes_allowed(n as u64) {
-                return Err(BridgeError::Io(
-                    "upstream->client byte rate exceeded".into(),
-                ));
-            }
-            let mut chunk = buf.split().freeze();
-            while chunk.has_remaining() {
-                let wrote = std::future::poll_fn(|cx| send.poll_send(cx, &mut chunk))
-                    .await
-                    .map_err(|e| BridgeError::Io(format!("{label} WT send: {e:?}")))?;
-                if wrote == 0 {
-                    return Err(BridgeError::Io(format!("{label} WT send returned 0")));
-                }
-            }
-        }
-    };
+    let wt_to_io = pump_wt_recv_to_io(&mut recv, &mut io_write, &activity, &limits, label);
+    let io_to_wt = pump_io_to_wt_send(&mut io_read, &mut send, &activity, &limits, label);
 
     let cancelled = async {
         match &cancel {
@@ -314,7 +325,9 @@ pub(crate) async fn bridge_one_stream(
         BidiStreamKind::Tcp { hostname, port } => {
             format!("{}:{port}", hostname.to_ascii_lowercase())
         }
-        BidiStreamKind::WtProxySub { session_id } => format!("wt-proxy:{session_id}"),
+        BidiStreamKind::WtProxySub { session_id } | BidiStreamKind::WtProxyUni { session_id } => {
+            format!("wt-proxy:{session_id}")
+        }
     }) else {
         send.reset(0x04);
         recv.stop_sending(0x04);
@@ -472,6 +485,30 @@ pub(crate) async fn bridge_one_stream(
             )
             .await
         }
+        BidiStreamKind::WtProxyUni { session_id } => {
+            let Some(registry) = wt_proxies else {
+                send.reset(0x04);
+                recv.stop_sending(0x04);
+                return Err(BridgeError::BadHeader(
+                    "WebTransport proxy extension was not negotiated".to_owned(),
+                ));
+            };
+            let Some(upstream) = registry.get(session_id) else {
+                send.reset(0x04);
+                recv.stop_sending(0x04);
+                return Err(BridgeError::BadHeader(format!(
+                    "unknown WT_PROXY_UNI session {session_id}"
+                )));
+            };
+            bridge_downstream_uni_to_upstream(
+                (send, recv),
+                rx_buf.freeze(),
+                upstream,
+                header.priority,
+                limits,
+            )
+            .await
+        }
     }
 }
 
@@ -546,6 +583,100 @@ async fn bridge_downstream_to_upstream(
     .await
 }
 
+async fn bridge_downstream_uni_to_upstream(
+    (mut downstream_send, mut downstream_recv): (WtBidiSend, WtBidiRecv),
+    initial: Bytes,
+    upstream: Arc<WtProxySession>,
+    priority: i32,
+    limits: &SessionLimits,
+) -> Result<(), BridgeError> {
+    if !limits.stream_open_allowed() {
+        refuse_stream(&mut downstream_send, &mut downstream_recv, 0x04);
+        return Err(BridgeError::Io(
+            "WebTransport proxy stream-open rate exceeded".to_owned(),
+        ));
+    }
+    let _permit = match upstream.stream_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            refuse_stream(&mut downstream_send, &mut downstream_recv, 0x04);
+            return Err(BridgeError::Io(
+                "WebTransport proxy stream cap reached".to_owned(),
+            ));
+        }
+    };
+    let open_timeout =
+        Duration::from_millis(limits.options.connect_timeout_ms.unwrap_or(10_000).max(1));
+    let mut upstream_send =
+        match tokio::time::timeout(open_timeout, upstream.session.open_uni()).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                refuse_stream(&mut downstream_send, &mut downstream_recv, 0x03);
+                return Err(BridgeError::Io(format!(
+                    "upstream WebTransport uni stream open: {error}"
+                )));
+            }
+            Err(_) => {
+                refuse_stream(&mut downstream_send, &mut downstream_recv, 0x03);
+                return Err(BridgeError::Io(
+                    "upstream WebTransport uni stream open timed out".to_owned(),
+                ));
+            }
+        };
+    let _ = upstream_send.set_priority(priority);
+
+    if !initial.is_empty() {
+        if !limits.tcp_bytes_allowed(initial.len() as u64) {
+            let _ = upstream_send.reset(0x04);
+            refuse_stream(&mut downstream_send, &mut downstream_recv, 0x04);
+            return Err(BridgeError::Io(
+                "client->upstream byte rate exceeded".to_owned(),
+            ));
+        }
+        if let Err(error) = upstream_send.write_all(&initial).await {
+            let _ = upstream_send.reset(0x03);
+            refuse_stream(&mut downstream_send, &mut downstream_recv, 0x03);
+            return Err(BridgeError::Io(format!(
+                "upstream WT uni initial write: {error}"
+            )));
+        }
+    }
+
+    let activity = Activity::new();
+    let idle = idle_limit(limits.options.stream_idle_timeout_ms, 600_000);
+    let outcome = tokio::select! {
+        _ = upstream.cancel.cancelled() => {
+            let _ = upstream_send.reset(0x00);
+            refuse_stream(&mut downstream_send, &mut downstream_recv, 0x00);
+            return Ok(());
+        }
+        _ = idle_expired(&activity, idle) => {
+            let _ = upstream_send.reset(0x03);
+            refuse_stream(&mut downstream_send, &mut downstream_recv, 0x03);
+            return Err(BridgeError::Io("upstream WT uni bridge idle timeout".to_owned()));
+        }
+        result = pump_wt_recv_to_io(
+            &mut downstream_recv,
+            &mut upstream_send,
+            &activity,
+            limits,
+            "upstream WT uni",
+        ) => result,
+    };
+
+    match outcome {
+        Ok(()) => {
+            let _ = std::future::poll_fn(|cx| downstream_send.poll_finish(cx)).await;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = upstream_send.reset(0x03);
+            refuse_stream(&mut downstream_send, &mut downstream_recv, 0x03);
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn pump_upstream_session(
     registry: Arc<WtProxyRegistry>,
     upstream: Arc<WtProxySession>,
@@ -598,7 +729,7 @@ pub(crate) fn pump_upstream_session(
 
     let stream_upstream = upstream.clone();
     let stream_downstream = downstream.clone();
-    let stream_limits = limits;
+    let stream_limits = limits.clone();
     let stream_tasks = tasks.clone();
     tasks.spawn(async move {
         loop {
@@ -689,19 +820,97 @@ pub(crate) fn pump_upstream_session(
     });
 
     let uni_upstream = upstream.clone();
+    let uni_downstream = downstream.clone();
+    let uni_limits = limits;
+    let uni_tasks = tasks.clone();
     tasks.spawn(async move {
         loop {
             let accepted = tokio::select! {
                 _ = uni_upstream.cancel.cancelled() => return,
                 result = uni_upstream.session.accept_uni() => result,
             };
-            match accepted {
-                Ok(mut stream) => {
-                    let _ = stream.stop(0x04);
-                    debug!(session_id = uni_upstream.id, "wisp: upstream unidirectional WT stream rejected; wisp-wt proxy carries bidi substreams");
+            let mut upstream_recv = match accepted {
+                Ok(stream) => stream,
+                Err(error) => {
+                    debug!(session_id = uni_upstream.id, error = %error, "wisp: upstream WT uni accept ended");
+                    return;
                 }
-                Err(_) => return,
+            };
+            if !uni_limits.stream_open_allowed() {
+                debug!(
+                    session_id = uni_upstream.id,
+                    "wisp: upstream WT uni rejected by stream-open limit"
+                );
+                let _ = upstream_recv.stop(0x04);
+                continue;
             }
+            let permit = match uni_upstream.stream_slots.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    debug!(
+                        session_id = uni_upstream.id,
+                        "wisp: upstream WT uni rejected by stream cap"
+                    );
+                    let _ = upstream_recv.stop(0x04);
+                    continue;
+                }
+            };
+            let downstream = uni_downstream.clone();
+            let upstream = uni_upstream.clone();
+            let limits = uni_limits.clone();
+            uni_tasks.spawn(async move {
+                let open_timeout = Duration::from_millis(
+                    limits.options.connect_timeout_ms.unwrap_or(10_000).max(1),
+                );
+                let downstream_bidi = match tokio::time::timeout(
+                    open_timeout,
+                    downstream.open_bi(downstream.session_id()),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => {
+                        let _ = upstream_recv.stop(0x03);
+                        debug!(session_id = upstream.id, error = ?error, "wisp: downstream WT bidi open failed for uni stream");
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = upstream_recv.stop(0x03);
+                        debug!(
+                            session_id = upstream.id,
+                            "wisp: downstream WT bidi open timed out for uni stream"
+                        );
+                        return;
+                    }
+                };
+                let (mut downstream_send, mut downstream_recv) =
+                    H3BidiStream::<Bytes>::split(downstream_bidi);
+                let mut header = wisp_wire::encode_wt_proxy_uni_stream_header(upstream.id, 0);
+                while header.has_remaining() {
+                    match std::future::poll_fn(|cx| downstream_send.poll_send(cx, &mut header))
+                        .await
+                    {
+                        Ok(0) | Err(_) => {
+                            let _ = upstream_recv.stop(0x03);
+                            downstream_recv.stop_sending(0x03);
+                            return;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                downstream_recv.stop_sending(0);
+                if let Err(error) = bridge_upstream_uni_to_downstream(
+                    upstream_recv,
+                    downstream_send,
+                    upstream,
+                    limits,
+                    permit,
+                )
+                .await
+                {
+                    debug!(error = %error, "wisp: upstream-initiated WT uni stream bridge ended");
+                }
+            });
         }
     });
 
@@ -743,4 +952,39 @@ async fn bridge_upstream_to_downstream(
         "upstream WT",
     )
     .await
+}
+
+async fn bridge_upstream_uni_to_downstream(
+    mut upstream_recv: web_transport_quinn::RecvStream,
+    mut downstream_send: WtBidiSend,
+    upstream: Arc<WtProxySession>,
+    limits: SessionLimits,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(), BridgeError> {
+    let activity = Activity::new();
+    let idle = idle_limit(limits.options.stream_idle_timeout_ms, 600_000);
+    let outcome = tokio::select! {
+        _ = upstream.cancel.cancelled() => {
+            let _ = upstream_recv.stop(0x00);
+            downstream_send.reset(0x00);
+            return Ok(());
+        }
+        _ = idle_expired(&activity, idle) => {
+            let _ = upstream_recv.stop(0x03);
+            downstream_send.reset(0x03);
+            return Err(BridgeError::Io("upstream WT uni bridge idle timeout".to_owned()));
+        }
+        result = pump_io_to_wt_send(
+            &mut upstream_recv,
+            &mut downstream_send,
+            &activity,
+            &limits,
+            "upstream WT uni",
+        ) => result,
+    };
+    if outcome.is_err() {
+        let _ = upstream_recv.stop(0x03);
+        downstream_send.reset(0x03);
+    }
+    outcome
 }

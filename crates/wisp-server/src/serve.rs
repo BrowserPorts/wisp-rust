@@ -45,6 +45,7 @@ use wisp_tun::{Binding, TunnelService};
 use wisp_wire::{
     datagram_class, datagram_kind, encode_control_frame, Extension, IpTunnel, ProxyControl,
     TunnelClose, TunnelFrame, UdpClose, UdpOpenFrame, WebTransportProxy, WtProxyClose,
+    WtProxyOpenFrame,
 };
 use wisp_wisp_server::frontend::header_advertises_wisp_v2;
 use wisp_wisp_server::{
@@ -1386,7 +1387,7 @@ impl TunnelOutput for SessionTunnelOutput {
     }
 }
 
-/// Hot loop: per-session, accept bidi streams and bridge to TCP/WT_PROXY_SUB.
+/// Hot loop: per-session, accept bidi streams and bridge to TCP/WT_PROXY_SUB/WT_PROXY_UNI.
 async fn accept_streams_loop(
     session: Arc<WebTransportSession<MsQuicConnection, Bytes>>,
     connector: Arc<TcpConnector>,
@@ -1619,7 +1620,7 @@ impl ControlSink for BridgeSink {
         );
         self.flows.close(frame.flow_id);
     }
-    async fn on_wt_proxy_open(&mut self, url: String) {
+    async fn on_wt_proxy_open(&mut self, frame: WtProxyOpenFrame) {
         let Some(registry) = self.wt_proxies.clone() else {
             return;
         };
@@ -1631,7 +1632,7 @@ impl ControlSink for BridgeSink {
         self.tasks.spawn(async move {
             let opened = tokio::select! {
                 _ = session_cancel.cancelled() => return,
-                result = registry.open(&url) => result,
+                result = registry.open(&frame.url, &frame.cert_hashes) => result,
             };
             match opened {
                 Ok(upstream) => {

@@ -3339,6 +3339,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-native-certs",
+ "sha2",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

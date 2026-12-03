@@ -55,6 +55,7 @@
 //!
 //! - `TCP = 0x01`: `[port:u16 LE][hostLen:u16 LE][hostname]`.
 //! - `WT_PROXY_SUB = 0x02`: `[sessionId:u32 LE]`.
+//! - `WT_PROXY_UNI = 0x03`: `[sessionId:u32 LE]`.
 //!
 //! ### Per-flow UDP uni stream (server↔client, always available)
 //!
@@ -78,6 +79,7 @@ pub const WISP_WT_CONTROL_SEND_ORDER: i32 = i32::MAX;
 
 pub const WISP_WT_PROXY_UPSTREAM_DATAGRAM_MAX_AGE_MS: u32 = 1_000;
 pub const WISP_WT_PROXY_UPSTREAM_DATAGRAM_HIGH_WATER_MARK: u32 = 256;
+pub const MAX_WT_PROXY_CERT_HASHES: usize = 16;
 
 /// Frame type bytes carried in the first byte of the frame body.
 pub mod frame_type {
@@ -105,6 +107,7 @@ pub mod frame_type {
 pub mod stream_kind {
     pub const TCP: u8 = 0x01;
     pub const WT_PROXY_SUB: u8 = 0x02;
+    pub const WT_PROXY_UNI: u8 = 0x03;
 }
 
 /// Datagram kind discriminator, the byte after the priority class.
@@ -276,6 +279,12 @@ pub enum WireError {
     WtProxyOpenUrlTooShort,
     #[error("wisp-wt WT_PROXY_OPEN url not utf-8")]
     WtProxyOpenUrlNotUtf8,
+    #[error("wisp-wt WT_PROXY_OPEN too many cert hashes: {0}")]
+    WtProxyOpenTooManyCertHashes(u8),
+    #[error("wisp-wt WT_PROXY_OPEN cert hash truncated")]
+    WtProxyOpenCertHashTooShort,
+    #[error("wisp-wt WT_PROXY_OPEN invalid cert hash length: {0}")]
+    WtProxyOpenInvalidCertHashLen(u8),
     #[error("wisp-wt WT_PROXY_OPENED too short")]
     WtProxyOpenedTooShort,
     #[error("wisp-wt WT_PROXY_CLOSE too short")]
@@ -349,6 +358,12 @@ pub struct TunnelClose {
     pub reason: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WtProxyOpenFrame {
+    pub url: String,
+    pub cert_hashes: Vec<[u8; 32]>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WtProxyClose {
     pub session_id: u32,
@@ -368,6 +383,7 @@ pub struct BidiStreamHeader {
 pub enum BidiStreamKind {
     Tcp { port: u16, hostname: String },
     WtProxySub { session_id: u32 },
+    WtProxyUni { session_id: u32 },
 }
 
 /// Class- and kind-prefixed datagram.
@@ -565,15 +581,35 @@ pub fn parse_udp_close_payload(payload: &[u8]) -> Result<UdpClose> {
 }
 
 pub fn encode_wt_proxy_open_frame(url: &str) -> Bytes {
+    encode_wt_proxy_open_with_hashes_frame(url, &[])
+}
+
+pub fn encode_wt_proxy_open_with_hashes_frame(url: &str, cert_hashes: &[[u8; 32]]) -> Bytes {
     let bytes = url.as_bytes();
-    let mut out = BytesMut::with_capacity(7 + bytes.len());
-    put_frame_header(&mut out, frame_type::WT_PROXY_OPEN, 2 + bytes.len());
+    let hash_tail = if cert_hashes.is_empty() {
+        0
+    } else {
+        1 + cert_hashes.len() * (1 + 32)
+    };
+    let mut out = BytesMut::with_capacity(5 + 2 + bytes.len() + hash_tail);
+    put_frame_header(
+        &mut out,
+        frame_type::WT_PROXY_OPEN,
+        2 + bytes.len() + hash_tail,
+    );
     out.put_u16_le(bytes.len() as u16);
     out.extend_from_slice(bytes);
+    if !cert_hashes.is_empty() {
+        out.put_u8(u8::try_from(cert_hashes.len()).expect("cert_hashes count fits u8"));
+        for hash in cert_hashes {
+            out.put_u8(32);
+            out.extend_from_slice(hash);
+        }
+    }
     out.freeze()
 }
 
-pub fn parse_wt_proxy_open_payload(payload: &[u8]) -> Result<String> {
+pub fn parse_wt_proxy_open_payload(payload: &[u8]) -> Result<WtProxyOpenFrame> {
     if payload.len() < 2 {
         return Err(WireError::WtProxyOpenTooShort);
     }
@@ -584,9 +620,41 @@ pub fn parse_wt_proxy_open_payload(payload: &[u8]) -> Result<String> {
     if end > payload.len() {
         return Err(WireError::WtProxyOpenUrlTooShort);
     }
-    std::str::from_utf8(&payload[2..end])
+    let url = std::str::from_utf8(&payload[2..end])
         .map(|s| s.to_owned())
-        .map_err(|_| WireError::WtProxyOpenUrlNotUtf8)
+        .map_err(|_| WireError::WtProxyOpenUrlNotUtf8)?;
+
+    let mut cert_hashes = Vec::new();
+    if payload.len() > end {
+        let hash_count = payload[end] as usize;
+        if hash_count > MAX_WT_PROXY_CERT_HASHES {
+            return Err(WireError::WtProxyOpenTooManyCertHashes(hash_count as u8));
+        }
+        let mut offset = end + 1;
+        cert_hashes.reserve(hash_count);
+        for _ in 0..hash_count {
+            if offset >= payload.len() {
+                return Err(WireError::WtProxyOpenCertHashTooShort);
+            }
+            let hash_len = payload[offset] as usize;
+            offset += 1;
+            if hash_len != 32 {
+                return Err(WireError::WtProxyOpenInvalidCertHashLen(hash_len as u8));
+            }
+            let hash_end = offset
+                .checked_add(32)
+                .ok_or(WireError::WtProxyOpenCertHashTooShort)?;
+            if hash_end > payload.len() {
+                return Err(WireError::WtProxyOpenCertHashTooShort);
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&payload[offset..hash_end]);
+            cert_hashes.push(hash);
+            offset = hash_end;
+        }
+    }
+
+    Ok(WtProxyOpenFrame { url, cert_hashes })
 }
 
 pub fn encode_wt_proxy_opened_frame(session_id: u32) -> Bytes {
@@ -708,6 +776,15 @@ pub fn encode_wt_proxy_sub_stream_header(session_id: u32, priority: i32) -> Byte
     buf.freeze()
 }
 
+/// Encode the priority-prefixed WT_PROXY_UNI bidi header.
+pub fn encode_wt_proxy_uni_stream_header(session_id: u32, priority: i32) -> Bytes {
+    let mut buf = BytesMut::with_capacity(9);
+    buf.put_i32_le(priority);
+    buf.put_u8(stream_kind::WT_PROXY_UNI);
+    buf.put_u32_le(session_id);
+    buf.freeze()
+}
+
 /// Try to parse a bidi stream header (priority + kind + kind-specific tail).
 /// Returns `Ok(None)` on a short read; the caller should buffer more bytes.
 pub fn try_parse_bidi_stream_header(buf: &[u8]) -> Result<Option<(BidiStreamHeader, usize)>> {
@@ -747,6 +824,19 @@ pub fn try_parse_bidi_stream_header(buf: &[u8]) -> Result<Option<(BidiStreamHead
                 BidiStreamHeader {
                     priority,
                     kind: BidiStreamKind::WtProxySub { session_id },
+                },
+                9,
+            )))
+        }
+        stream_kind::WT_PROXY_UNI => {
+            if buf.len() < 9 {
+                return Ok(None);
+            }
+            let session_id = u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]);
+            Ok(Some((
+                BidiStreamHeader {
+                    priority,
+                    kind: BidiStreamKind::WtProxyUni { session_id },
                 },
                 9,
             )))
@@ -878,8 +968,88 @@ mod tests {
     fn wt_proxy_open_roundtrip() {
         let f = encode_wt_proxy_open_frame("https://upstream.example/wisp-wt");
         let parsed = decode_frame_body(&f[4..]).unwrap();
-        let url = parse_wt_proxy_open_payload(&parsed.payload).unwrap();
-        assert_eq!(url, "https://upstream.example/wisp-wt");
+        let open = parse_wt_proxy_open_payload(&parsed.payload).unwrap();
+        assert_eq!(open.url, "https://upstream.example/wisp-wt");
+        assert!(open.cert_hashes.is_empty());
+        // Legacy compact encoding carries no trailing hash count byte.
+        assert_eq!(
+            parsed.payload.len(),
+            2 + "https://upstream.example/wisp-wt".len()
+        );
+    }
+
+    #[test]
+    fn wt_proxy_open_with_hashes_roundtrip() {
+        let hashes = [[0x11u8; 32], [0x22u8; 32]];
+        let url = "https://pod-1.qdmux.roblox.com/connect?ticket=abc";
+        let f = encode_wt_proxy_open_with_hashes_frame(url, &hashes);
+        let parsed = decode_frame_body(&f[4..]).unwrap();
+        assert_eq!(parsed.frame_type, frame_type::WT_PROXY_OPEN);
+        let open = parse_wt_proxy_open_payload(&parsed.payload).unwrap();
+        assert_eq!(open.url, url);
+        assert_eq!(open.cert_hashes, hashes);
+
+        // Explicit zero trailing hash count parses as empty hashes.
+        let mut zero_hashes = BytesMut::new();
+        zero_hashes.put_u16_le(url.len() as u16);
+        zero_hashes.extend_from_slice(url.as_bytes());
+        zero_hashes.put_u8(0);
+        let open_zero = parse_wt_proxy_open_payload(&zero_hashes).unwrap();
+        assert_eq!(open_zero.url, url);
+        assert!(open_zero.cert_hashes.is_empty());
+
+        // Maximum allowed hash count (16) succeeds.
+        let max_hashes: Vec<[u8; 32]> = (0..MAX_WT_PROXY_CERT_HASHES as u8)
+            .map(|i| [i; 32])
+            .collect();
+        let f_max = encode_wt_proxy_open_with_hashes_frame(url, &max_hashes);
+        let parsed_max = decode_frame_body(&f_max[4..]).unwrap();
+        let open_max = parse_wt_proxy_open_payload(&parsed_max.payload).unwrap();
+        assert_eq!(open_max.cert_hashes, max_hashes);
+    }
+
+    #[test]
+    fn wt_proxy_open_rejects_malformed_hashes() {
+        let url = b"https://example.com";
+        let mut base = BytesMut::new();
+        base.put_u16_le(url.len() as u16);
+        base.extend_from_slice(url);
+
+        // > 16 hashes rejected
+        let mut too_many = base.clone();
+        too_many.put_u8((MAX_WT_PROXY_CERT_HASHES + 1) as u8);
+        assert!(matches!(
+            parse_wt_proxy_open_payload(&too_many),
+            Err(WireError::WtProxyOpenTooManyCertHashes(17))
+        ));
+
+        // Missing hash entry after count
+        let mut missing_entry = base.clone();
+        missing_entry.put_u8(1);
+        assert!(matches!(
+            parse_wt_proxy_open_payload(&missing_entry),
+            Err(WireError::WtProxyOpenCertHashTooShort)
+        ));
+
+        // Non-32 hash length rejected
+        let mut bad_len = base.clone();
+        bad_len.put_u8(1);
+        bad_len.put_u8(20);
+        bad_len.extend_from_slice(&[0u8; 20]);
+        assert!(matches!(
+            parse_wt_proxy_open_payload(&bad_len),
+            Err(WireError::WtProxyOpenInvalidCertHashLen(20))
+        ));
+
+        // Truncated 32-byte hash rejected
+        let mut truncated = base.clone();
+        truncated.put_u8(1);
+        truncated.put_u8(32);
+        truncated.extend_from_slice(&[0xaa; 31]);
+        assert!(matches!(
+            parse_wt_proxy_open_payload(&truncated),
+            Err(WireError::WtProxyOpenCertHashTooShort)
+        ));
     }
 
     #[test]
@@ -977,6 +1147,24 @@ mod tests {
                 assert_eq!(session_id, 0xaabbccdd);
             }
             _ => panic!("expected WT_PROXY_SUB"),
+        }
+        assert_eq!(consumed, h.len());
+    }
+
+    #[test]
+    fn wt_proxy_uni_header_roundtrip() {
+        let h = encode_wt_proxy_uni_stream_header(0x11223344, -12);
+        assert_eq!(h[4], stream_kind::WT_PROXY_UNI);
+        for len in 5..h.len() {
+            assert!(try_parse_bidi_stream_header(&h[..len]).unwrap().is_none());
+        }
+        let (parsed, consumed) = try_parse_bidi_stream_header(&h).unwrap().unwrap();
+        assert_eq!(parsed.priority, -12);
+        match parsed.kind {
+            BidiStreamKind::WtProxyUni { session_id } => {
+                assert_eq!(session_id, 0x11223344);
+            }
+            _ => panic!("expected WT_PROXY_UNI"),
         }
         assert_eq!(consumed, h.len());
     }

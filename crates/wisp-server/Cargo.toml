@@ -24,6 +24,7 @@ h3-datagram = { workspace = true }
 web-transport-quinn = { workspace = true }
 rustls-native-certs = { workspace = true }
 rustls = { workspace = true }
+sha2 = { workspace = true }
 msquic = { workspace = true }
 wisp-wire = { path = "../wisp-wire" }
 wisp-ip = { path = "../wisp-ip" }

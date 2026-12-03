@@ -16,7 +16,7 @@ use wisp_wire::{
     parse_tunnel_close_payload, parse_tunnel_payload, parse_udp_close_payload,
     parse_udp_open_payload, parse_wt_proxy_close_payload, parse_wt_proxy_open_payload,
     ProxyControl, TunnelClose, TunnelFrame, Udp, UdpClose, UdpOpenFrame, WebTransportProxy,
-    WtProxyClose,
+    WtProxyClose, WtProxyOpenFrame,
 };
 
 use crate::handshake::{ControlIo, ControlIoError};
@@ -40,7 +40,7 @@ pub trait ControlSink: Send {
     async fn on_control_text(&mut self, text: String);
     async fn on_udp_open(&mut self, frame: UdpOpenFrame);
     async fn on_udp_close(&mut self, frame: UdpClose);
-    async fn on_wt_proxy_open(&mut self, url: String);
+    async fn on_wt_proxy_open(&mut self, frame: WtProxyOpenFrame);
     async fn on_wt_proxy_close(&mut self, frame: WtProxyClose);
     async fn on_tunnel_open(&mut self, frame: TunnelFrame);
     async fn on_tunnel_close(&mut self, frame: TunnelClose);
@@ -126,7 +126,7 @@ impl<'a> SessionDispatch<'a> {
                     );
                 }
                 frame_type::WT_PROXY_OPEN => match parse_wt_proxy_open_payload(&parsed.payload) {
-                    Ok(url) => sink.on_wt_proxy_open(url).await,
+                    Ok(frame) => sink.on_wt_proxy_open(frame).await,
                     Err(e) => return ControlOutcome::Error(e.to_string()),
                 },
                 frame_type::WT_PROXY_CLOSE if !self.ctx.has::<WebTransportProxy>() => {
@@ -179,7 +179,8 @@ mod tests {
     use wisp_dos::DosGuard;
     use wisp_wire::{
         encode_close_frame, encode_control_frame, encode_frame, encode_udp_close_frame,
-        encode_udp_open_frame, encode_wt_proxy_open_frame, Extension,
+        encode_udp_open_frame, encode_wt_proxy_open_frame, encode_wt_proxy_open_with_hashes_frame,
+        Extension,
     };
 
     struct ChanIo {
@@ -200,7 +201,7 @@ mod tests {
         controls: Vec<String>,
         udp_opens: Vec<UdpOpenFrame>,
         udp_closes: Vec<UdpClose>,
-        wt_opens: Vec<String>,
+        wt_opens: Vec<WtProxyOpenFrame>,
         wt_closes: Vec<WtProxyClose>,
         tunnel_opens: Vec<TunnelFrame>,
         tunnel_closes: Vec<TunnelClose>,
@@ -217,8 +218,8 @@ mod tests {
         async fn on_udp_close(&mut self, frame: UdpClose) {
             self.udp_closes.push(frame);
         }
-        async fn on_wt_proxy_open(&mut self, url: String) {
-            self.wt_opens.push(url);
+        async fn on_wt_proxy_open(&mut self, frame: WtProxyOpenFrame) {
+            self.wt_opens.push(frame);
         }
         async fn on_wt_proxy_close(&mut self, frame: WtProxyClose) {
             self.wt_closes.push(frame);
@@ -439,8 +440,14 @@ mod tests {
     #[tokio::test]
     async fn dispatches_negotiated_wt_proxy_frames() {
         let (tx, rx) = mpsc::unbounded_channel();
+        let hash = [0xab_u8; 32];
         tx.send(body(&encode_wt_proxy_open_frame(
             "https://upstream.example/wisp-wt/token",
+        )))
+        .unwrap();
+        tx.send(body(&encode_wt_proxy_open_with_hashes_frame(
+            "https://pod-1.qdmux.roblox.com/connect?ticket=abc",
+            &[hash],
         )))
         .unwrap();
         tx.send(body(&wisp_wire::encode_wt_proxy_close_frame(9, 4, "bye")))
@@ -452,7 +459,19 @@ mod tests {
         ctx.negotiated.insert(WebTransportProxy::ID);
         let outcome = SessionDispatch::new(&ctx).run(&mut io, &mut rec).await;
         assert!(matches!(outcome, ControlOutcome::PeerClose { .. }));
-        assert_eq!(rec.wt_opens, vec!["https://upstream.example/wisp-wt/token"]);
+        assert_eq!(
+            rec.wt_opens,
+            vec![
+                WtProxyOpenFrame {
+                    url: "https://upstream.example/wisp-wt/token".to_owned(),
+                    cert_hashes: vec![],
+                },
+                WtProxyOpenFrame {
+                    url: "https://pod-1.qdmux.roblox.com/connect?ticket=abc".to_owned(),
+                    cert_hashes: vec![hash],
+                },
+            ]
+        );
         assert_eq!(rec.wt_closes.len(), 1);
         assert_eq!(rec.wt_closes[0].session_id, 9);
     }

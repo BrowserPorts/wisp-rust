@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -39,8 +40,8 @@ pub enum WtProxyError {
     SessionIdsExhausted,
 }
 
-/// Validated URL fields retained separately so logs never need the full path,
-/// which can contain a Wisp path token.
+/// Validated URL fields retained separately so logs never need the full path
+/// or query string, which can contain a Wisp path token or session parameters.
 #[derive(Debug, Clone)]
 pub struct ValidatedWtUrl {
     pub url: Url,
@@ -63,9 +64,9 @@ pub fn validate_upstream_url(
             "URL user information is not allowed".to_owned(),
         ));
     }
-    if url.query().is_some() || url.fragment().is_some() {
+    if url.fragment().is_some() {
         return Err(WtProxyError::InvalidUrl(
-            "URL query strings and fragments are not allowed".to_owned(),
+            "URL fragments are not allowed".to_owned(),
         ));
     }
     let host = url
@@ -105,8 +106,17 @@ impl WtProxyConnector {
         })
     }
 
-    pub async fn connect(&self, raw_url: &str) -> Result<ConnectedWtProxy, WtProxyError> {
+    pub async fn connect(
+        &self,
+        raw_url: &str,
+        cert_hashes: &[[u8; 32]],
+    ) -> Result<ConnectedWtProxy, WtProxyError> {
         let target = validate_upstream_url(raw_url, self.max_host_bytes)?;
+        let config = if cert_hashes.is_empty() {
+            self.client_config.clone()
+        } else {
+            client_config_with_hashes(cert_hashes)?
+        };
         let addresses = self
             .destination
             .resolve(&target.host, target.port)
@@ -117,7 +127,7 @@ impl WtProxyConnector {
         for remote in addresses {
             match tokio::time::timeout(
                 self.connect_timeout,
-                connect_one(remote, &target, self.client_config.clone()),
+                connect_one(remote, &target, config.clone()),
             )
             .await
             {
@@ -130,6 +140,20 @@ impl WtProxyConnector {
             WtProxyError::Connect("resolver returned no permitted addresses".to_owned())
         }))
     }
+}
+
+fn finish_quinn_client_config(
+    mut tls: rustls::ClientConfig,
+) -> Result<quinn::ClientConfig, WtProxyError> {
+    tls.alpn_protocols = vec![ALPN.as_bytes().to_vec()];
+    tls.enable_early_data = false;
+
+    let crypto = QuicClientConfig::try_from(tls).map_err(|e| WtProxyError::Tls(e.to_string()))?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
 }
 
 fn client_config() -> Result<quinn::ClientConfig, WtProxyError> {
@@ -149,21 +173,108 @@ fn client_config() -> Result<quinn::ClientConfig, WtProxyError> {
     }
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| WtProxyError::Tls(e.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.as_bytes().to_vec()];
-    tls.enable_early_data = false;
 
-    let crypto = QuicClientConfig::try_from(tls).map_err(|e| WtProxyError::Tls(e.to_string()))?;
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(15)));
-    config.transport_config(Arc::new(transport));
+    let config = finish_quinn_client_config(tls)?;
     let _ = CLIENT_CONFIG.set(config.clone());
     Ok(CLIENT_CONFIG.get().cloned().unwrap_or(config))
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// WebTransport `serverCertificateHashes` verifier: accepts any leaf
+/// certificate whose SHA-256 DER digest matches one of the caller-supplied
+/// hashes, without requiring a platform CA chain (for self-signed/ephemeral
+/// WebTransport server certificates).
+#[derive(Debug)]
+struct PinnedCertHashVerifier {
+    hashes: Vec<[u8; 32]>,
+    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl PinnedCertHashVerifier {
+    fn new(hashes: Vec<[u8; 32]>) -> Self {
+        Self {
+            hashes,
+            supported_algs: rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms,
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCertHashVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let actual: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        let mut matched = false;
+        for expected in &self.hashes {
+            matched |= constant_time_eq_32(&actual, expected);
+        }
+        if matched {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.supported_algs.supported_schemes()
+    }
+}
+
+fn client_config_with_hashes(
+    cert_hashes: &[[u8; 32]],
+) -> Result<quinn::ClientConfig, WtProxyError> {
+    if cert_hashes.is_empty() || cert_hashes.len() > wisp_wire::MAX_WT_PROXY_CERT_HASHES {
+        return Err(WtProxyError::Tls(
+            "invalid serverCertificateHashes count".to_owned(),
+        ));
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedCertHashVerifier::new(cert_hashes.to_vec()));
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| WtProxyError::Tls(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    finish_quinn_client_config(tls)
 }
 
 async fn connect_one(
@@ -261,7 +372,11 @@ impl WtProxyRegistry {
         })
     }
 
-    pub async fn open(&self, url: &str) -> Result<Arc<WtProxySession>, WtProxyError> {
+    pub async fn open(
+        &self,
+        url: &str,
+        cert_hashes: &[[u8; 32]],
+    ) -> Result<Arc<WtProxySession>, WtProxyError> {
         let session_slot = self
             .session_slots
             .clone()
@@ -271,7 +386,7 @@ impl WtProxyRegistry {
             _ = self.cancel.cancelled() => {
                 return Err(WtProxyError::Connect("downstream session closed".to_owned()));
             }
-            result = self.connector.connect(url) => result?,
+            result = self.connector.connect(url, cert_hashes) => result?,
         };
         let id = self.allocate_id()?;
         let session = Arc::new(WtProxySession::new(
@@ -321,11 +436,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_secure_upstream_url() {
+    fn validates_secure_upstream_url_with_and_without_query() {
         let parsed = validate_upstream_url("https://proxy.example/wisp-wt/token", 255).unwrap();
         assert_eq!(parsed.host, "proxy.example");
         assert_eq!(parsed.port, 443);
         assert_eq!(parsed.url.path(), "/wisp-wt/token");
+        assert_eq!(parsed.url.query(), None);
+
+        let with_query = validate_upstream_url(
+            "https://pod-1.qdmux.roblox.com:443/connect?ticket=abc&v=2",
+            255,
+        )
+        .unwrap();
+        assert_eq!(with_query.host, "pod-1.qdmux.roblox.com");
+        assert_eq!(with_query.port, 443);
+        assert_eq!(with_query.url.path(), "/connect");
+        assert_eq!(with_query.url.query(), Some("ticket=abc&v=2"));
     }
 
     #[test]
@@ -333,8 +459,8 @@ mod tests {
         for raw in [
             "http://proxy.example/wisp-wt",
             "https://user:pass@proxy.example/wisp-wt",
-            "https://proxy.example/wisp-wt?token=secret",
             "https://proxy.example/wisp-wt#fragment",
+            "https://proxy.example/wisp-wt?token=secret#fragment",
         ] {
             assert!(validate_upstream_url(raw, 255).is_err(), "accepted {raw}");
         }
@@ -343,5 +469,42 @@ mod tests {
     #[test]
     fn rejects_oversized_host() {
         assert!(validate_upstream_url("https://proxy.example/wisp-wt", 4).is_err());
+    }
+
+    #[test]
+    fn pinned_cert_hash_verifier_accepts_matching_and_rejects_mismatched() {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{ServerName, UnixTime};
+
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["pod-1.qdmux.roblox.com".to_owned()])
+                .expect("self-signed cert");
+        let der = certified.cert.der().clone();
+        let digest: [u8; 32] = Sha256::digest(der.as_ref()).into();
+        let server_name = ServerName::try_from("pod-1.qdmux.roblox.com").unwrap();
+        let now = UnixTime::now();
+
+        let exact = PinnedCertHashVerifier::new(vec![digest]);
+        assert!(exact
+            .verify_server_cert(&der, &[], &server_name, &[], now)
+            .is_ok());
+        assert!(!exact.supported_verify_schemes().is_empty());
+
+        let multi = PinnedCertHashVerifier::new(vec![[0u8; 32], digest, [0xffu8; 32]]);
+        assert!(multi
+            .verify_server_cert(&der, &[], &server_name, &[], now)
+            .is_ok());
+
+        let mut wrong = digest;
+        wrong[0] ^= 0x01;
+        let mismatch = PinnedCertHashVerifier::new(vec![wrong]);
+        assert!(mismatch
+            .verify_server_cert(&der, &[], &server_name, &[], now)
+            .is_err());
+
+        let empty = PinnedCertHashVerifier::new(vec![]);
+        assert!(empty
+            .verify_server_cert(&der, &[], &server_name, &[], now)
+            .is_err());
     }
 }
