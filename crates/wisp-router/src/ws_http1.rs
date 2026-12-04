@@ -253,6 +253,13 @@ impl AsyncWrite for PrefixedIo {
     }
 }
 
+impl PrefixedIo {
+    #[cfg(target_os = "linux")]
+    pub fn into_parts(self) -> (Bytes, TcpStream) {
+        (self.prefix, self.tcp)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

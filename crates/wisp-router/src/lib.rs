@@ -6,10 +6,12 @@
 //! H3 transport and the router is the seam where the two are unified once
 //! that transport grows a `:protocol = websocket` variant.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod accept;
 pub mod tls;
+#[cfg(target_os = "linux")]
+mod ws_epoll;
 pub mod ws_h2;
 mod ws_http1;
 pub mod ws_plain;

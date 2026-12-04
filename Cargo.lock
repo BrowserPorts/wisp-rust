@@ -3284,6 +3284,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "http",
+ "libc",
  "rustls",
  "rustls-pki-types",
  "sha1_smol",
@@ -3296,7 +3297,9 @@ dependencies = [
  "wisp-config",
  "wisp-dos",
  "wisp-iphash",
+ "wisp-proxy",
  "wisp-reports",
+ "wisp-wisp",
  "wisp-wisp-server",
  "wisp-ws-h2",
 ]

@@ -133,6 +133,8 @@ pub async fn serve_bound_ws_plain_listener(
         ctx.options.max_connections_per_ip,
     );
     let refusals = Refusals::new(64);
+    #[cfg(target_os = "linux")]
+    let epoll_pool = crate::ws_epoll::EpollPool::new(ctx.shutdown.clone());
 
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -160,6 +162,8 @@ pub async fn serve_bound_ws_plain_listener(
         tune_accepted(&tcp);
         let ctx = ctx.clone();
         let edge_secret = cfg.trusted_edge_secret.clone();
+        #[cfg(target_os = "linux")]
+        let epoll_pool = epoll_pool.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_connection(
                 tcp,
@@ -168,6 +172,8 @@ pub async fn serve_bound_ws_plain_listener(
                 cfg.trust_forwarded_headers,
                 edge_secret,
                 preauth_guard,
+                #[cfg(target_os = "linux")]
+                epoll_pool,
             )
             .await
             {
@@ -208,6 +214,7 @@ async fn handle_connection(
     trust_forwarded_headers: bool,
     edge_secret: Option<Secret>,
     preauth_guard: AcceptGuard,
+    #[cfg(target_os = "linux")] epoll_pool: Arc<crate::ws_epoll::EpollPool>,
 ) -> Result<(), std::io::Error> {
     let timeout =
         std::time::Duration::from_millis(ctx.options.handshake_timeout_ms.unwrap_or(10_000));
@@ -294,6 +301,26 @@ async fn handle_connection(
     let io = accept_upgrade(pending).await?;
     let _conn_guard = admitted.conn_guard;
     drop(preauth_guard);
+    let server_ctx = ctx.build_server_context(
+        client_ip,
+        admitted.client_hash,
+        &admitted.view,
+        client_advertises_v2,
+    );
+    #[cfg(target_os = "linux")]
+    if crate::ws_epoll::can_fast_path(&server_ctx) {
+        let (prefix, tcp) = io.into_parts();
+        match tcp.into_std() {
+            Ok(std_tcp) => {
+                epoll_pool.serve(std_tcp, prefix, server_ctx).await;
+                return Ok(());
+            }
+            Err(error) => {
+                debug!(%error, "wisp-ws-plain: tcp into_std failed");
+                return Ok(());
+            }
+        }
+    }
     let ws_max_payload = (admitted.view.server_options.max_binary_frame_bytes as usize)
         .max(admitted.view.server_options.max_text_frame_bytes as usize)
         .saturating_add(1024);
@@ -301,12 +328,6 @@ async fn handle_connection(
         .config(Config::default().flush_threshold(WS_FLUSH_THRESHOLD))
         .limits(Limits::default().max_payload_len(Some(ws_max_payload)))
         .serve(io);
-    let server_ctx = ctx.build_server_context(
-        client_ip,
-        admitted.client_hash,
-        &admitted.view,
-        client_advertises_v2,
-    );
     if let Err(error) = serve_websocket(ws, server_ctx).await {
         debug!(%error, "wisp-ws-plain connection ended with error");
     }
